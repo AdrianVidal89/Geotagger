@@ -2382,6 +2382,23 @@ def _index_request(base, force=False):
     threading.Thread(target=_index_worker, args=(str(base),), daemon=True).start()
     return True
 
+# Al cambiar de carpeta de trabajo (un favorito) el repaso esperaba a la vez
+# que el listado que el usuario esta mirando: los dos recorriendo el mismo
+# arbol en el NAS. Se deja para unos segundos despues y, si mientras tanto se
+# cambia otra vez, solo se repasa la ultima.
+INDEX_AL_CAMBIAR = 4.0
+_index_diferido = [0]
+
+def _index_request_later(espera=INDEX_AL_CAMBIAR):
+    _index_diferido[0] += 1
+    gen = _index_diferido[0]
+    def lanzar():
+        if gen == _index_diferido[0]:
+            _index_request(_work_root())
+    t = threading.Timer(espera, lanzar)
+    t.daemon = True
+    t.start()
+
 def _index_photos(base):
     """Fotos CON coordenadas bajo base, tal como las conoce el indice."""
     lo, hi = _index_range(base)
@@ -3291,7 +3308,7 @@ def work_root():
     if target is None or not target.is_dir():
         return jsonify({"error": "la carpeta no existe"}), 400
     _save_settings({"work_root": rel})
-    _index_request(target, force=True)
+    _index_request_later()
     return jsonify(_work_root_info())
 
 @app.route("/api/favorites", methods=["GET", "POST"])
