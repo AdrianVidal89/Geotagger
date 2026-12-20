@@ -36,7 +36,10 @@ var gtBoot = (function () {
     var h = location.hash, sub = /\?sub$/.test(h), path = "";
     h = h.replace(/\?sub$/, "");
     if (h && h !== "#" && h !== "#/") path = decodeURIComponent(h.replace(/^#\//, ""));
-    var key = path + (sub ? "\u0001sub" : "");
+    // La clave lleva la carpeta de trabajo: todos los favoritos abren la raiz
+    // de la suya (ruta ""), y sin ella compartian el listado guardado
+    var root = localStorage.getItem("gt-root") || "";
+    var key = root + "\u0002" + path + (sub ? "\u0001sub" : "");
     var etag = localStorage.getItem("gt-etag") === key ? localStorage.getItem("gt-etag-v") : null;
     var disk = new Promise(function (res) {
       try {
@@ -162,6 +165,7 @@ header .spacer{flex:1}
 .fav-item:hover{background:var(--surface)}
 .fav-item.cur{background:#e8f0fe;color:var(--primary);font-weight:500}
 .fav-item svg{width:15px;height:15px;fill:var(--yellow);flex-shrink:0}
+.fav-item .spinner{width:15px;height:15px;border-width:2px}
 .fav-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fav-del{
   border:none;background:none;color:var(--text2);cursor:pointer;
@@ -3157,10 +3161,14 @@ async function navigate(path, opts) {
   updateSelUI();
   const c = document.getElementById("content");
   if (!keep) {
+    // Las miniaturas en camino eran de la carpeta anterior: que no le quiten
+    // las conexiones al listado nuevo
+    singleQueue.length = 0;
+    for (const bt of thBatches) bt.ctl.abort();
     c.innerHTML = '<div class="empty-state"><div class="spinner"></div><p style="margin-top:12px">Cargando...</p></div>';
   }
   const seq = ++navSeq;
-  const key = path + (subMode ? "\u0001sub" : "");
+  const key = listKey(path, subMode);
   const pintar = (data) => {
     browseFiles(data.files, data.base);
     renderBreadcrumb(path);
@@ -3223,6 +3231,10 @@ async function navigate(path, opts) {
 // nada ha cambiado contesta "304" sin cuerpo; si algo cambio, llega el listado
 // nuevo y la rejilla se repinta en el mismo sitio.
 let navSeq = 0;
+// Una misma ruta ("" sobre todo) es otra carpeta en cada carpeta de trabajo
+function listKey(path, sub) {
+  return workRootPath + "\u0002" + path + (sub ? "\u0001sub" : "");
+}
 const ListCache = (() => {
   const MEM = 4, DISCO = 12;
   const mem = new Map();          // clave -> {etag, data} (ya leido: sin JSON.parse)
@@ -4802,6 +4814,7 @@ const NAS_LABEL = "NAS";      // etiqueta de la raíz del NAS en el selector
 function showWorkRoot(d) {
   workRootName = d.name || NAS_LABEL;
   workRootPath = d.path || "";
+  try { localStorage.setItem("gt-root", workRootPath); } catch (e) {}
   const el = document.getElementById("work-root-name");
   el.textContent = workRootName;
   el.title = d.abs || d.path || "";
@@ -4810,9 +4823,13 @@ function showWorkRoot(d) {
 
 async function loadWorkRoot() {
   try {
+    const antes = workRootPath;
     const res = await fetch("/api/work_root");
     showWorkRoot(await res.json());
     renderBreadcrumb(currentPath);
+    // Se cambio desde otro dispositivo: lo pintado al arrancar salio del
+    // listado guardado de la carpeta de trabajo anterior
+    if (workRootPath !== antes) navigate(pathFromHash(), { replace: true, sub: subFromHash() });
   } catch(e) {}
 }
 
@@ -6266,7 +6283,11 @@ window.addEventListener("resize", () => { if (mapView.classList.contains("on")) 
 // carpeta de trabajo a esa ruta y la galería arranca allí.
 const FAV_STAR = '<svg viewBox="0 0 24 24"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>';
 let favorites = [];
-let workRootPath = "";      // carpeta de trabajo, relativa a la raíz del NAS
+// carpeta de trabajo, relativa a la raíz del NAS. Arranca con la última que se
+// usó en este dispositivo, para que la primera carpeta salga del listado bueno
+let workRootPath = (() => { try { return localStorage.getItem("gt-root") || ""; } catch (e) { return ""; } })();
+// Favorito pulsado cuyo listado aún no ha llegado (se marca con un spinner)
+let favPending = null;
 
 function favCurrentFull() {
   return [workRootPath, currentPath].filter(Boolean).join("/");
@@ -6278,9 +6299,12 @@ function renderFavorites() {
     list.innerHTML = '<div class="fav-empty">Marca una carpeta con la estrella para volver a ella de un clic.</div>';
   } else {
     const here = favCurrentFull();
+    const esEste = f => favPending
+      ? f.path === favPending.path && !!f.recursive === favPending.rec
+      : f.path === here && !!f.recursive === subMode;
     list.innerHTML = favorites.map(f =>
-      '<div class="fav-item' + (f.path === here && !!f.recursive === subMode ? ' cur' : '') + '" data-path="' + esc(f.path) + '" data-rec="' + (f.recursive ? 1 : 0) + '">' +
-      FAV_STAR + '<span class="fav-name" title="' + esc(f.path || "NAS") + (f.recursive ? " (con subcarpetas)" : "") + '">' + esc(f.name) + '</span>' +
+      '<div class="fav-item' + (esEste(f) ? ' cur' : '') + (favPending && esEste(f) ? ' pend' : '') + '" data-path="' + esc(f.path) + '" data-rec="' + (f.recursive ? 1 : 0) + '">' +
+      (favPending && esEste(f) ? '<div class="spinner"></div>' : FAV_STAR) + '<span class="fav-name" title="' + esc(f.path || "NAS") + (f.recursive ? " (con subcarpetas)" : "") + '">' + esc(f.name) + '</span>' +
       (f.recursive ? '<span class="fav-sub" title="Se abre con todas las fotos de sus subcarpetas">todo</span>' : '') +
       '<button class="fav-del" title="Quitar de favoritos">✕</button></div>'
     ).join("");
@@ -6335,21 +6359,52 @@ async function removeFavorite(path, recursive) {
   } catch(e) {}
 }
 
+// Los cambios de carpeta de trabajo van al servidor de uno en uno y en orden:
+// con dos favoritos pulsados seguidos, el NAS podia quedarse con el primero
+// mientras la galeria ensenaba el segundo
+let favSeq = 0, favChain = Promise.resolve();
 async function goToFavorite(path, recursive) {
-  try {
+  const seq = ++favSeq;
+  const fav = favorites.find(f => f.path === path && !!f.recursive === !!recursive);
+  // Respuesta inmediata: el favorito queda marcado como "abriendo" y la
+  // rejilla deja de ensenar la carpeta anterior
+  favPending = { path: path, rec: !!recursive };
+  renderFavorites();
+  singleQueue.length = 0;
+  for (const bt of thBatches) bt.ctl.abort();
+  // Nada (seleccionar todo, un atajo) puede actuar sobre las fotos de antes
+  allFiles = [];
+  currentFiles = [];
+  selectedFiles.clear();
+  updateSelUI();
+  contentEl.innerHTML = '<div class="empty-state"><div class="spinner"></div><p style="margin-top:12px">Abriendo ' +
+    esc(fav ? fav.name : (path.split("/").pop() || NAS_LABEL)) + '...</p></div>';
+  closeSidebar();
+  const cambio = favChain.then(async () => {
+    if (seq !== favSeq) return null;       // ya se pidio otro: este sobra
     const res = await fetch("/api/work_root", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({ path: path })
     });
-    const d = await res.json();
-    if (d.error) return;
+    return res.json();
+  });
+  favChain = cambio.catch(() => null);
+  try {
+    const d = await cambio;
+    if (seq !== favSeq) return;
+    if (!d || d.error) throw new Error(d && d.error);
     showWorkRoot(d);
     selectedFiles.clear();
+    favPending = null;
     await navigate("", { replace: true, sub: !!recursive });
-    renderFavorites();
-  } catch(e) {}
-  closeSidebar();
+  } catch(e) {
+    if (seq !== favSeq) return;
+    favPending = null;
+    contentEl.innerHTML = '<div class="empty-state"><p>No se pudo abrir ' + esc(fav ? fav.name : path) + '</p>' +
+      '<small>' + esc((e && e.message) || "Error de conexión") + '</small></div>';
+  }
+  if (seq === favSeq) renderFavorites();
 }
 
 document.getElementById("btn-fav-add").addEventListener("click", addFavorite);
