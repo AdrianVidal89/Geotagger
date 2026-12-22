@@ -4,13 +4,12 @@
 .lc{
   --lc-bg:#1b1b1b; --lc-stage:#141414; --lc-panel:#242424; --lc-panel2:#2c2c2c;
   --lc-line:#353535; --lc-text:#cfcfcf; --lc-dim:#8c8c8c; --lc-hi:#f2f2f2;
-  --lc-accent:#3f8ff0; --lc-thumb:#e8e8e8;
+  --lc-accent:#47bdf8; --lc-thumb:#e8e8e8;
   position:fixed;inset:0;z-index:400;display:none;flex-direction:column;
   background:var(--lc-bg);color:var(--lc-text);
   font:13px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
   user-select:none;-webkit-user-select:none;
 }
-html[data-theme="tron"] .lc{--lc-accent:#00e5ff}
 .lc.on{display:flex}
 body.lc-open{overflow:hidden}
 
@@ -28,8 +27,7 @@ body.lc-open{overflow:hidden}
   font:inherit;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
 .lc-btn:hover:not(:disabled){background:#3a3a3a}
 .lc-btn:disabled{opacity:.4;cursor:default}
-.lc-btn.primary{background:var(--lc-accent);border-color:var(--lc-accent);color:#fff}
-html[data-theme="tron"] .lc-btn.primary{color:#001218}
+.lc-btn.primary{background:var(--lc-accent);border-color:var(--lc-accent);color:#04141f}
 .lc-btn.sm{height:26px;padding:0 10px;font-size:12px;font-weight:500}
 .lc-btn.sm.on{background:#4a4a4a;border-color:#666}
 

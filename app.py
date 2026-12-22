@@ -8,6 +8,7 @@ import json
 import ctypes
 import base64
 import hashlib
+import html
 import uuid
 import tempfile
 import shutil
@@ -220,7 +221,7 @@ def _send_report(subject, body_html):
         msg["From"] = SMTP_USER
         msg["To"] = recipient
         msg.attach(MIMEText(body_html, "html"))
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as s:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as s:
             s.starttls()
             s.login(SMTP_USER, SMTP_PASS)
             s.sendmail(SMTP_USER, recipient, msg.as_string())
@@ -279,7 +280,7 @@ def _write_gps_exiftool(path, lat, lon, alt=None):
         cmd.append("-GPSAltitudeRef=" + ("0" if alt >= 0 else "1"))
     cmd.append(str(path))
     m0 = _mtime(path)
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     if result.returncode != 0:
         raise Exception(result.stderr.strip())
     _trigger_reindex(path)
@@ -2388,13 +2389,20 @@ def _index_request(base, force=False):
 # cambia otra vez, solo se repasa la ultima.
 INDEX_AL_CAMBIAR = 4.0
 _index_diferido = [0]
+_index_pendiente = [True]       # hay un repaso apuntado que aun no ha empezado
+                                # (al arrancar, el de _index_background)
+
+def _index_ocupado():
+    return _index_state["scanning"] or _index_pendiente[0]
 
 def _index_request_later(espera=INDEX_AL_CAMBIAR):
     _index_diferido[0] += 1
+    _index_pendiente[0] = True
     gen = _index_diferido[0]
     def lanzar():
         if gen == _index_diferido[0]:
             _index_request(_work_root())
+            _index_pendiente[0] = False
     t = threading.Timer(espera, lanzar)
     t.daemon = True
     t.start()
@@ -3016,6 +3024,7 @@ def _index_background():
                 _index_request(root)
         except Exception:
             pass
+        _index_pendiente[0] = False
         time.sleep(INDEX_INTERVAL)
 
 threading.Thread(target=_index_background, daemon=True).start()
@@ -3212,8 +3221,8 @@ def manifest():
         "start_url": "/",
         "scope": "/",
         "display": "standalone",
-        "background_color": "#05080d",
-        "theme_color": "#05080d",
+        "background_color": "#0a1118",
+        "theme_color": "#0a1118",
         "icons": [
             {"src": "/static/icons/icon-192.png", "sizes": "192x192", "type": "image/png"},
             {"src": "/static/icons/icon-512.png", "sizes": "512x512", "type": "image/png"},
@@ -3230,7 +3239,7 @@ def manifest():
 def settings():
     if request.method == "GET":
         return jsonify(_load_settings())
-    data = request.json
+    data = request.get_json(silent=True) or {}
     _save_settings(data)
     return jsonify({"ok": True})
 
@@ -3619,6 +3628,10 @@ def browse():
         # prepararlas de una vez (con barra de progreso). Va en una cabecera
         # y no en el JSON para que el JSON se pueda guardar hecho.
         extra["X-Thumbs-Missing"] = str(_thumbs_missing(clave, firma, exactas))
+        # El indice sigue leyendo: puede faltar el dato de fecha, objetivo o
+        # color de algunas fotos. La galeria vuelve a pedirlas cuando acabe
+        if _index_ocupado():
+            extra["X-Indexing"] = "1"
 
     # El ETag sale del CONTENIDO: si el indice ha cambiado en cosas que no se
     # ven aqui (otra carpeta, un repaso que deja todo igual), sigue siendo 304
@@ -3768,13 +3781,21 @@ def _make_thumb(abs_path, cache_file, fmt):
             capture_output=True, timeout=15
         )
         if result.returncode == 0 and result.stdout:
-            if fmt != "WEBP":
+            # La miniatura incrustada no lleva EXIF propio: hay que girarla
+            # segun el RAW (igual que hace la vista previa) o las verticales
+            # salian tumbadas en la galeria
+            img = Image.open(io.BytesIO(result.stdout))
+            op = ORIENTATION_OPS.get(_read_orientation(abs_path))
+            if op is None and fmt != "WEBP":
                 _cache_store(cache_file, result.stdout)
                 return
-            # La miniatura incrustada viene en JPEG: pasarla a WebP
-            img = Image.open(io.BytesIO(result.stdout))
+            if op is not None:
+                img = img.transpose(op)
             buf = io.BytesIO()
-            img.save(buf, format="WEBP", quality=82, method=4)
+            if fmt == "WEBP":
+                img.save(buf, format="WEBP", quality=82, method=4)
+            else:
+                img.save(buf, format="JPEG", quality=85)
             _cache_store(cache_file, buf.getvalue())
             return
 
@@ -4058,18 +4079,23 @@ def write_gps():
     files = data.get("files") or []
 
     targets, ok, errors = [], [], []
+    origen = {}             # ruta en disco -> la que mando la galeria (la que falle
+                            # se senala por su ruta: el nombre puede repetirse)
+    rel = ""
     for rel in files:
         path = _resolve_path(rel)
         if path is None or not path.exists():
-            errors.append({"file": rel, "error": "no existe o ruta invalida"})
+            errors.append({"file": rel, "path": rel, "error": "no existe o ruta invalida"})
             continue
         if path.suffix.lower() not in SUPPORTED_EXTS:
-            errors.append({"file": path.name, "error": "formato no soportado"})
+            errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": "formato no soportado"})
             continue
         try:
-            targets.append(sanitize_path(path))
+            path = sanitize_path(path)
+            origen[str(path)] = rel
+            targets.append(path)
         except Exception as e:
-            errors.append({"file": path.name, "error": str(e)})
+            errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": str(e)})
 
     args = ["-GPSLatitude=" + str(abs(lat)), "-GPSLatitudeRef=" + ("N" if lat >= 0 else "S"),
             "-GPSLongitude=" + str(abs(lon)), "-GPSLongitudeRef=" + ("E" if lon >= 0 else "W")]
@@ -4082,7 +4108,7 @@ def write_gps():
             result = _run_exiftool_batch(args, chunk)
         except Exception as e:
             for path in chunk:
-                errors.append({"file": path.name, "error": str(e)})
+                errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": str(e)})
             continue
         escritas = result.updated if result.returncode == 0 else 0
         if escritas != len(chunk):
@@ -4093,7 +4119,7 @@ def write_gps():
                     _write_gps_exiftool(path, lat, lon, alt)
                     ok.append(path.name)
                 except Exception as e:
-                    errors.append({"file": path.name, "error": str(e)})
+                    errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": str(e)})
             continue
         for path in chunk:
             _after_write(path, antes.get(str(path)))
@@ -4151,21 +4177,25 @@ def write_rating():
     files = data.get("files") or []
 
     targets, sellos, ok, errors = [], {}, [], []
+    origen = {}             # ruta en disco -> la que mando la galeria (la que falle
+                            # se senala por su ruta: el nombre puede repetirse)
+    rel = ""
     for rel in files:
         path = _resolve_path(rel)
         if path is None or not path.exists():
-            errors.append({"file": rel, "error": "no existe o ruta invalida"})
+            errors.append({"file": rel, "path": rel, "error": "no existe o ruta invalida"})
             continue
         if path.suffix.lower() not in SUPPORTED_EXTS:
-            errors.append({"file": path.name, "error": "formato no soportado"})
+            errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": "formato no soportado"})
             continue
         try:
             path = sanitize_path(path)
+            origen[str(path)] = rel
             st = os.stat(str(path))
             sellos[str(path)] = (st.st_atime_ns, st.st_mtime_ns)
             targets.append(path)
         except Exception as e:
-            errors.append({"file": path.name, "error": str(e)})
+            errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": str(e)})
 
     # Quitar las estrellas BORRA el campo en vez de dejar un 0 escrito: una foto
     # sin clasificar tiene que quedar como estaba antes de tocarla.
@@ -4189,7 +4219,7 @@ def write_rating():
             result = _run_exiftool_batch(args, chunk)
         except Exception as e:
             for path in chunk:
-                errors.append({"file": path.name, "error": str(e)})
+                errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": str(e)})
             continue
         # Volver a poner las mismas estrellas no cambia nada ("unchanged"), asi
         # que aqui no sirve contar las actualizadas: lo que delata un fallo es
@@ -4202,7 +4232,7 @@ def write_rating():
                         raise RuntimeError(uno.stderr or "ExifTool no pudo escribir")
                     anotar(path)
                 except Exception as e:
-                    errors.append({"file": path.name, "error": str(e)})
+                    errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": str(e)})
             continue
         for path in chunk:
             anotar(path)
@@ -4223,16 +4253,20 @@ def write_redo():
     files = data.get("files") or []
 
     targets, sellos, ok, errors = [], {}, [], []
+    origen = {}             # ruta en disco -> la que mando la galeria (la que falle
+                            # se senala por su ruta: el nombre puede repetirse)
+    rel = ""
     for rel in files:
         path = _resolve_path(rel)
         if path is None or not path.exists():
-            errors.append({"file": rel, "error": "no existe o ruta invalida"})
+            errors.append({"file": rel, "path": rel, "error": "no existe o ruta invalida"})
             continue
         if path.suffix.lower() not in SUPPORTED_EXTS:
-            errors.append({"file": path.name, "error": "formato no soportado"})
+            errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": "formato no soportado"})
             continue
         try:
             path = sanitize_path(path)
+            origen[str(path)] = rel
             if not redo and not _index_is_redo(path):
                 ok.append(path.name)       # no la llevaba: nada que quitar
                 continue
@@ -4240,7 +4274,7 @@ def write_redo():
             sellos[str(path)] = (st.st_atime_ns, st.st_mtime_ns)
             targets.append(path)
         except Exception as e:
-            errors.append({"file": path.name, "error": str(e)})
+            errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": str(e)})
 
     args = ["-P", "-XMP:Label=" + (REDO_LABEL if redo else "")]
 
@@ -4260,7 +4294,7 @@ def write_redo():
             result = _run_exiftool_batch(args, chunk)
         except Exception as e:
             for path in chunk:
-                errors.append({"file": path.name, "error": str(e)})
+                errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": str(e)})
             continue
         if result.returncode != 0:
             for path in chunk:
@@ -4270,7 +4304,7 @@ def write_redo():
                         raise RuntimeError(uno.stderr or "ExifTool no pudo escribir")
                     anotar(path)
                 except Exception as e:
-                    errors.append({"file": path.name, "error": str(e)})
+                    errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": str(e)})
             continue
         for path in chunk:
             anotar(path)
@@ -4320,18 +4354,23 @@ def write_date():
             return jsonify({"error": "fecha no valida"}), 400
 
     targets, ok, errors = [], [], []
+    origen = {}             # ruta en disco -> la que mando la galeria (la que falle
+                            # se senala por su ruta: el nombre puede repetirse)
+    rel = ""
     for rel in files:
         path = _resolve_path(rel)
         if path is None or not path.exists():
-            errors.append({"file": rel, "error": "no existe o ruta invalida"})
+            errors.append({"file": rel, "path": rel, "error": "no existe o ruta invalida"})
             continue
         if path.suffix.lower() not in SUPPORTED_EXTS:
-            errors.append({"file": path.name, "error": "formato no soportado"})
+            errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": "formato no soportado"})
             continue
         try:
-            targets.append(sanitize_path(path))
+            path = sanitize_path(path)
+            origen[str(path)] = rel
+            targets.append(path)
         except Exception as e:
-            errors.append({"file": path.name, "error": str(e)})
+            errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": str(e)})
 
     # Mismo cambio para todas: una sola llamada a ExifTool por lote
     args = _date_write_args(exif_date, shift, sync_file)
@@ -4357,7 +4396,7 @@ def write_date():
             if previa.get("fecha"):
                 con_fecha.append(path)
             else:
-                errors.append({"file": path.name,
+                errors.append({"file": path.name, "path": origen.get(str(path), rel),
                                "error": "la foto no tiene fecha previa que desplazar"})
         targets = con_fecha
     else:
@@ -4371,7 +4410,7 @@ def write_date():
             result = _run_exiftool_batch(args, chunk)
         except Exception as e:
             for path in chunk:
-                errors.append({"file": path.name, "error": str(e)})
+                errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": str(e)})
             continue
         escritas = result.updated if result.returncode == 0 else 0
         if shift:
@@ -4389,7 +4428,7 @@ def write_date():
                     # usan la galeria y el renombrado
                     _done(path, nueva["fecha"])
                 else:
-                    errors.append({"file": path.name,
+                    errors.append({"file": path.name, "path": origen.get(str(path), rel),
                                    "error": "no se pudo desplazar la fecha"})
             continue
         if escritas == len(chunk):
@@ -4404,7 +4443,7 @@ def write_date():
                                                shift=shift, sync_file=sync_file)
                 ok.append(written.name)
             except Exception as e:
-                errors.append({"file": path.name, "error": str(e)})
+                errors.append({"file": path.name, "path": origen.get(str(path), rel), "error": str(e)})
     return jsonify({"ok": ok, "errors": errors, "date": exif_date or ""})
 
 @app.route("/api/rotate", methods=["POST"])
@@ -4925,6 +4964,7 @@ def edit_develop_status():
 def _index_status_dict():
     return {
         "scanning": bool(_index_state["scanning"]),
+        "pending": bool(_index_pendiente[0]),
         "done": _index_state["done"],
         "total": _index_state["total"],
         "updated_at": _index_state["at"],
@@ -5135,9 +5175,9 @@ def rename_files():
     via Path.rename). NO abre, NO lee el contenido de pixel, NO reescribe la
     imagen. El archivo es identico byte a byte tras el renombrado.
     """
-    data = request.json
-    fallback_name = data.get("location_name", "").strip()
-    files = data["files"]
+    data = request.get_json(silent=True) or {}
+    fallback_name = str(data.get("location_name") or "").strip()
+    files = data.get("files") or []
     ok, errors = [], []
     seen = {}
     geocode_cache = {}
@@ -5217,25 +5257,34 @@ def rename_files():
             errors.append({"file": path.name, "error": str(e)})
     return jsonify({"ok": ok, "errors": errors})
 
+def _entero(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
 @app.route("/api/send_report", methods=["POST"])
 def send_report():
-    data = request.json
-    action = data.get("action", "Operacion")
-    folder = data.get("folder", "")
-    ok_count = data.get("ok_count", 0)
-    err_count = data.get("err_count", 0)
-    total = data.get("total", 0)
-    err_files = data.get("err_files", [])
+    # Sin destinatario no hay nada que montar ni que enviar
+    if not SMTP_PASS or not str(_load_settings().get("recipient_email") or "").strip():
+        return jsonify({"ok": True, "sent": False})
+    data = request.get_json(silent=True) or {}
+    action = str(data.get("action") or "Operacion")
+    folder = str(data.get("folder") or "")
+    ok_count = _entero(data.get("ok_count"))
+    err_count = _entero(data.get("err_count"))
+    total = _entero(data.get("total"))
+    err_files = [str(x) for x in (data.get("err_files") or [])]
     ts = datetime.now().strftime("%d/%m/%Y %H:%M")
 
     status = "OK" if err_count == 0 else "CON ERRORES"
-    subject = "GeoTagger: " + action + " " + status + " (" + str(total) + " archivos)"
+    subject = "GeoTagger: " + re.sub(r"[\r\n]+", " ", action) + " " + status + " (" + str(total) + " archivos)"
 
     body = "<div style='font-family:system-ui;max-width:500px;margin:0 auto;'>"
     body += "<h2 style='color:#1a73e8;'>GeoTagger — Reporte</h2>"
     body += "<table style='width:100%;border-collapse:collapse;'>"
-    body += "<tr><td style='padding:8px;color:#888;'>Accion</td><td style='padding:8px;font-weight:600;'>" + action + "</td></tr>"
-    body += "<tr><td style='padding:8px;color:#888;'>Carpeta</td><td style='padding:8px;'>" + (folder or "Raiz") + "</td></tr>"
+    body += "<tr><td style='padding:8px;color:#888;'>Accion</td><td style='padding:8px;font-weight:600;'>" + html.escape(action) + "</td></tr>"
+    body += "<tr><td style='padding:8px;color:#888;'>Carpeta</td><td style='padding:8px;'>" + html.escape(folder or "Raiz") + "</td></tr>"
     body += "<tr><td style='padding:8px;color:#888;'>Fecha</td><td style='padding:8px;'>" + ts + "</td></tr>"
     body += "<tr><td style='padding:8px;color:#888;'>Total</td><td style='padding:8px;'>" + str(total) + " archivos</td></tr>"
     body += "<tr><td style='padding:8px;color:#888;'>Exitosos</td><td style='padding:8px;color:#34a853;font-weight:600;'>" + str(ok_count) + "</td></tr>"
@@ -5244,40 +5293,42 @@ def send_report():
     if err_files:
         body += "<h3 style='color:#ea4335;margin-top:16px;'>Archivos con error:</h3><ul>"
         for ef in err_files[:20]:
-            body += "<li style='font-size:0.9em;'>" + ef + "</li>"
+            body += "<li style='font-size:0.9em;'>" + html.escape(ef) + "</li>"
         if len(err_files) > 20:
             body += "<li>... y " + str(len(err_files) - 20) + " mas</li>"
         body += "</ul>"
     body += "</div>"
 
-    try:
-        _send_report(subject, body)
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)})
+    # De fondo: el servidor de correo puede tardar segundos (o no contestar) y
+    # quien espera no es el correo, es la galeria
+    threading.Thread(target=_send_report, args=(subject, body), daemon=True).start()
+    return jsonify({"ok": True, "sent": True})
 
 @app.route("/api/delete", methods=["POST"])
 def delete_files():
     """Elimina los archivos indicados de forma permanente."""
-    data = request.json
+    data = request.get_json(silent=True) or {}
     files = data.get("files", [])
     ok, errors = [], []
+    paths = []             # las rutas, no solo los nombres: con subcarpetas a la
+                           # vista puede haber dos fotos que se llamen igual
     for rel in files:
         path = _resolve_path(rel)
         if path is None:
-            errors.append({"file": rel, "error": "ruta inválida"})
+            errors.append({"file": rel, "path": rel, "error": "ruta inválida"})
             continue
         if not path.exists() or not path.is_file():
-            errors.append({"file": rel, "error": "no existe"})
+            errors.append({"file": rel, "path": rel, "error": "no existe"})
             continue
         try:
             _evict_thumb_cache(path)
             path.unlink()
             _index_forget(path)
             ok.append(path.name)
+            paths.append(rel)
         except Exception as e:
-            errors.append({"file": path.name, "error": str(e)})
-    return jsonify({"ok": ok, "errors": errors})
+            errors.append({"file": path.name, "path": rel, "error": str(e)})
+    return jsonify({"ok": ok, "paths": paths, "errors": errors})
 
 # ── Rostros: API (ver ROSTROS) ───────────────────────────────────────────────
 def _faces_like(root):
@@ -5435,7 +5486,7 @@ def download_zip():
     medio giga retenido en el contenedor hasta que el navegador terminara de
     bajarlo, que con una conexion lenta puede ser un buen rato.
     """
-    data = request.json
+    data = request.get_json(silent=True) or {}
     files = data.get("files", [])
     if not files:
         return jsonify({"error": "sin archivos"}), 400
@@ -5444,19 +5495,24 @@ def download_zip():
     fd, tmp_path = tempfile.mkstemp(prefix="zip_", suffix=".zip", dir=TMP_DIR)
     os.close(fd)
     try:
-        seen_names = {}
+        # strict_timestamps=False: el formato ZIP no admite fechas anteriores
+        # a 1980 y una sola foto antigua (la app pone al archivo la fecha de la
+        # foto) tiraba la descarga entera
+        seen_names = set()
         with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED,
-                             allowZip64=True) as zf:
+                             allowZip64=True, strict_timestamps=False) as zf:
             for rel in files:
                 path = _resolve_path(rel)
                 if not path or not path.exists() or not path.is_file():
                     continue
-                name = path.name
-                if name in seen_names:
-                    seen_names[name] += 1
-                    name = path.stem + "_" + str(seen_names[path.name]) + path.suffix
-                else:
-                    seen_names[path.name] = 1
+                # El nombre con sufijo tambien puede estar cogido (IMG.jpg de
+                # dos carpetas y ademas un IMG_2.jpg): se busca uno libre de
+                # verdad, sin distinguir mayusculas porque Windows no lo hace
+                name, n = path.name, 2
+                while name.lower() in seen_names:
+                    name = path.stem + "_" + str(n) + path.suffix
+                    n += 1
+                seen_names.add(name.lower())
                 zf.write(str(path), name)
     except Exception as e:
         _discard(tmp_path)
@@ -5564,6 +5620,7 @@ def upload_files():
             _trigger_reindex(candidate)
             ok.append(candidate.name)
         except Exception as e:
+            _discard(candidate)            # nada de fotos a medias en la carpeta
             errors.append({"file": name, "error": str(e)})
 
     if ok:

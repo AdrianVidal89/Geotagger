@@ -12,7 +12,7 @@ La app trabaja sobre dos niveles:
 | Concepto | Qué es | Cómo se fija |
 |---|---|---|
 | **Raíz del NAS** (`NAS_ROOT`) | Todo lo que el contenedor puede recorrer. Es el límite: no se puede salir de ahí. | Variable de entorno `NAS_ROOT`. Si no se indica, se usa el primer directorio que exista de `/nas`, `/share` o `/photos`. |
-| **Carpeta de trabajo** | La raíz de la galería: la carpeta que se ve al abrir la app. | Desde la interfaz, botón **Cambiar** del panel de carpetas. Se guarda en `settings.json`. También se puede fijar la inicial con `WORK_ROOT` (relativa a `NAS_ROOT`). |
+| **Carpeta de trabajo** | La raíz de la galería: la carpeta que se ve al abrir la app. | Desde la interfaz, botón **Cambiar**, junto a **Carpetas** en la columna izquierda. Se guarda en `settings.json`. También se puede fijar la inicial con `WORK_ROOT` (relativa a `NAS_ROOT`). |
 
 Para poder navegar por más carpetas del NAS hay que **montarlas en el
 contenedor**: el selector solo ve lo que está montado. Por ejemplo, montando
@@ -38,7 +38,7 @@ carpeta.
 <img src="static/icons/logo.svg" width="96" alt="GeoTagger">
 
 Un pin de ubicacion cuya cabeza es el diafragma de una camara: geo + foto, en
-los colores del tema Tron. Sale en la pestana del navegador, en la cabecera y
+los colores de los que sale la paleta de la interfaz. Sale en la pestana del navegador, en la cabecera y
 al anadir la app a la pantalla de inicio del iPad o el iPhone (Safari o
 Chrome: Compartir, "Anadir a pantalla de inicio"), donde se abre a pantalla
 completa como una app. En Android/Chrome tambien se puede instalar.
@@ -53,7 +53,7 @@ quitarla y volver a anadirla: iOS guarda el icono al crear el acceso.
 
 ## Organizar
 
-- **Nueva carpeta**: desde la barra superior se crea una carpeta dentro de la
+- **Nueva carpeta**: desde **Anadir** se crea una carpeta dentro de la
   que estes viendo, y tambien desde el propio selector de destino.
 - **Mover o copiar**: con fotos seleccionadas, el selector de destino recorre la
   carpeta de trabajo (nunca puede salirse de ella) y permite crear la carpeta
@@ -617,8 +617,8 @@ nada, se recurre a la del nombre (si se renombro por EXIF) y por ultimo a la
 del archivo.
 
 Los calendarios solo dejan elegir dias **dentro del intervalo de las fotos que
-se estan viendo** (de la mas antigua a la mas reciente; junto a los filtros se
-indica, p. ej. "Fotos del 02/03/2024 al 20/08/2025"). Si al cambiar de carpeta
+se estan viendo** (de la mas antigua a la mas reciente; se indica junto al
+filtro, p. ej. "02/03/2024 – 20/08/2025"). Si al cambiar de carpeta
 una fecha puesta queda fuera, se ajusta al extremo, y "Desde" nunca pasa de
 "Hasta".
 
@@ -692,19 +692,16 @@ Donde se ponen:
 - **En el visor**: la fila de estrellas de la barra superior, o directamente con
   el teclado —teclas `1` a `5` para puntuar y `0` para quitar la puntuacion—,
   sin soltar las flechas de pasar fotos.
-- **Sobre una seleccion**: la fila de estrellas del panel derecho (en movil, el
-  boton **Estrellas** de la barra flotante) aplica la misma puntuacion a todas
-  las fotos seleccionadas de una vez.
+- **Sobre una seleccion**: el boton **Estrellas** de la barra de seleccion aplica la
+  misma puntuacion a todas las fotos seleccionadas de una vez.
 
 En la rejilla, las fotos puntuadas ensenan sus estrellas en la esquina inferior.
 
-**El filtro de estrellas va SIEMPRE visible**, en su propia barra encima de la
-de filtros: es lo primero que se ve al entrar en una carpeta y no hay que
-desplegar nada para usarlo. Pulsando una estrella se ven las fotos con **esa
+El filtro esta en **Filtros**. Pulsando una estrella se ven las fotos con **esa
 puntuacion o mas** (volver a pulsarla quita el filtro); **Sin estrellas** deja
-solo las que no tienen ninguna. El filtro se conserva al cambiar de carpeta,
-igual que el criterio de orden, y en el desplegable de **Filtros** hay ademas
-un orden **Mas estrellas**.
+solo las que no tienen ninguna. Se conserva al cambiar de carpeta, igual que el
+orden, y mientras esta puesto se ve como etiqueta bajo la barra superior. En
+**Ordenar** hay ademas **Con mas estrellas primero**.
 
 ### Donde se guardan
 
@@ -734,13 +731,11 @@ revelado completo. Se marcan en un toque para hacerlo mas adelante:
 
 - **En el visor**: el boton del pincel de la barra superior, o la tecla **R**.
   Volver a pulsar quita la marca. El boton se pone naranja si la foto la lleva.
-- **Sobre una seleccion**: el boton **Marcar para reeditar** del panel derecho
-  (en movil, **Reeditar** en la barra flotante). Si todas las seleccionadas ya
-  estan marcadas, el mismo boton las desmarca.
+- **Sobre una seleccion**: **Mas > Marcar para reeditar**. Si todas las
+  seleccionadas ya estan marcadas, la misma opcion las desmarca.
 
 En la rejilla las fotos marcadas llevan un distintivo naranja en la esquina
-superior derecha. Para sacarlas, el chip **Para reeditar** de la barra de
-estrellas (se combina con el filtro de estrellas y los demas). Con
+superior derecha. Para sacarlas, **Filtros > Para reeditar** (se combina con el filtro de estrellas y los demas). Con
 **Subcarpetas** activado se ven las de todo el arbol de carpetas.
 
 La marca se guarda **dentro de la foto**, en `XMP:Label = Reeditar`: la etiqueta
@@ -751,7 +746,7 @@ foto con otra etiqueta de color puesta en Lightroom no la pierde.
 
 ## Filtrar por objetivo
 
-En la barra de **Filtros**, el desplegable **Objetivo** lista los objetivos con
+En **Filtros**, el apartado **Objetivo** lista los objetivos con
 que se hicieron las fotos que se estan viendo, con cuantas hay de cada uno. Se
 pueden marcar varios y se combina con la ubicacion, las fechas y las estrellas.
 Las fotos que no dicen con que objetivo se hicieron (escaneos, capturas,
@@ -768,7 +763,7 @@ cada RAW: esas fotos salen como "Sin datos".
 
 ## Filtrar por color
 
-En la barra de **Filtros**, el boton **Color** abre doce circulos (rojo, naranja,
+En **Filtros**, el apartado **Color** abre doce circulos (rojo, naranja,
 amarillo, verde, turquesa, azul, morado, rosa, marron, blanco, gris y negro).
 Al tocar uno salen las fotos en las que ese color ocupa al menos un 10% de la
 imagen; con varios marcados, las que tienen todos a la vez (azul + blanco para
@@ -786,7 +781,7 @@ fotos ya indexadas para sacar sus colores, de fondo.
 ## Renombrar despues de aplicar GPS
 
 El flujo normal es subir la foto, ponerle la ubicacion y renombrarla. Por eso,
-al terminar de **Aplicar GPS** —a una foto o a una seleccion entera— la app
+al terminar de poner la **Ubicacion** a una seleccion la app
 pregunta si se quieren **renombrar tambien** esas mismas fotos. Aceptando, se
 encadena el renombrado por EXIF sobre exactamente las fotos que recibieron las
 coordenadas (las que fallaron quedan fuera), sin tener que volver a
@@ -795,14 +790,14 @@ en la foto.
 
 ## Favoritos
 
-La estrella del panel de carpetas marca la carpeta que se esta viendo. Los
+La estrella junto al nombre de la carpeta marca la carpeta que se esta viendo. Los
 favoritos se guardan como rutas completas dentro del NAS, asi que pulsarlos
 cambia la carpeta de trabajo a esa ruta y la galeria arranca alli, vengas de
 donde vengas.
 
 ## Mapa
 
-Pulsando el logotipo se abren en un mapa las fotos de la carpeta actual y sus
+**Mapa**, en la columna izquierda, abre en un mapa las fotos de la carpeta actual y sus
 subcarpetas que tengan coordenadas, servidas por el indice (ver arriba): la
 primera apertura tarda lo que tarde el indice en construirse, y a partir de ahi
 es instantanea. El mapa no usa ninguna libreria externa: los mosaicos de OpenStreetMap
@@ -810,7 +805,7 @@ se colocan segun la proyeccion Mercator y los marcadores se agrupan por celdas d
 pantalla, de modo que mil fotos del mismo sitio no tapan el mapa. Pulsando un
 grupo se abren ESAS fotos como un album: la galeria muestra solo las de ese
 punto (aunque esten en carpetas distintas) con todas las herramientas de
-siempre, y las migas dicen "Mapa > N fotos aqui" para volver. El album se
+siempre, y las migas dicen "carpeta > Mapa > Este lugar" para volver. El album se
 guarda como el recuadro de coordenadas del grupo, no como una lista de rutas,
 asi que sobrevive a renombrar, editar o cambiar fechas: cambia el nombre del
 archivo, pero no el sitio donde se hizo la foto. Pulsando una foto suelta se ve
@@ -994,7 +989,7 @@ ajustar luz y color las fotos:
     verde-magenta).
   - *Auto restaurar*: calcula el equilibrio por canal y el relleno de sombras, y
     lo deja puesto en los controles para poder retocarlo. Tambien se puede
-    aplicar a VARIAS fotos a la vez desde el boton "Auto restaurar" del panel:
+    aplicar a VARIAS fotos a la vez seleccionandolas y con **Mas > Restaurar color automaticamente**:
     cada foto se analiza por separado.
   - *Enderezar*: rota +-15 grados y recorta al mayor rectangulo centrado con la
     misma proporcion, de modo que no quedan esquinas vacias. El factor depende
@@ -1047,32 +1042,33 @@ Mientras se arrastra un control que si obliga a recalcular (enderezar o la
 propia nitidez) la vista previa baja de resolucion, y al soltar se vuelve a la
 resolucion completa.
 
-## Tema Tron
+## Interfaz
 
-Además del tema clásico hay uno oscuro estilo *Tron Legacy*: neón cian y
-naranja, una rejilla bajo la galería y una estela de luz que recorre la
-cabecera. Se cambia con el botón del disco de la cabecera o en **Ajustes**, y
-queda recordado en el navegador (cada dispositivo elige el suyo).
+Cada cosa esta en un solo sitio:
 
-Está hecho para no costar velocidad en carpetas grandes:
+- **Columna izquierda**: donde se esta (mapa, favoritos, carpetas) y Ajustes. En
+  movil se abre con el boton de menu.
+- **Barra superior**: la carpeta actual y lo que se puede hacer con ella
+  (Subcarpetas, Filtros, Seleccionar, Anadir).
+- **Filtros**: todos en un panel, incluido el orden. Los que esten puestos se ven
+  como etiquetas bajo la barra y se quitan desde ahi.
+- **Barra de seleccion**: aparece al marcar fotos, con las mismas acciones en
+  escritorio y en movil. `Ctrl+A` marca todas y `Esc` termina.
+- **Avisos, menus y confirmaciones**: `toast()`, `popMenu()` y `askConfirm()`, uno
+  de cada para toda la app. `Esc` cierra solo lo que este encima.
 
-- Todo el tema es CSS bajo `html[data-theme="tron"]`; cambiar de tema solo
-  cambia ese atributo, sin volver a pedir ni pintar la galería desde JS.
-- Las tarjetas no llevan sombras en reposo: el brillo aparece solo al pasar el
-  ratón o al seleccionar. La rejilla va pintada con las tarjetas
-  (`background-attachment: local`), así que el scroll no la repinta.
-- No hay selectores universales. Un `::selection` y los `::-webkit-scrollbar`
-  sueltos subían un 50 % el recálculo de estilos al hacer scroll por 1.500
-  fotos, y se quitaron.
-- La animación de la cabecera solo mueve un elemento con `transform`, y se
-  para en móvil y con "reducir movimiento".
-- Las fuentes (Orbitron y Rajdhani) solo se piden con el tema activo, y con
-  `display=swap`.
+### Aspecto claro y oscuro
 
-Medido haciendo scroll por una carpeta de 1.500 fotos, el recálculo de
-estilos y el layout son iguales en los dos temas, y el tiempo por fotograma
-queda dentro del ruido de la medida (±4 %). El tema clásico da los mismos
-números que antes del cambio.
+En **Ajustes** se elige Automatico (sigue al sistema), Claro u Oscuro; cada
+navegador recuerda el suyo. Sustituye a los temas clasico y Tron: quien tuviera
+Tron pasa al oscuro. Los colores son variables CSS en `:root` y
+`html[data-theme="dark"]`; cambiar de tema solo cambia ese atributo, sin volver
+a pintar la galeria desde JS. No se descargan fuentes: se usa la del sistema.
+
+Para no perder fluidez en carpetas grandes, las tarjetas no llevan sombras,
+filtros ni animaciones de entrada, y no hay selectores universales sueltos (un
+`::selection` subia un 50 % el recalculo de estilos con 1.500 fotos). La lista
+ordenada se guarda, asi que poner o quitar un filtro no vuelve a ordenar.
 
 ## Seguridad
 
