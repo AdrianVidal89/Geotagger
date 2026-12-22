@@ -131,6 +131,90 @@ export class Editor {
         return ret;
     }
     /**
+     * @returns {Float32Array}
+     */
+    gl_aux() {
+        const ret = wasm.editor_gl_aux(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * @returns {Uint16Array}
+     */
+    gl_chroma() {
+        const ret = wasm.editor_gl_chroma(this.__wbg_ptr);
+        var v1 = getArrayU16FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        return v1;
+    }
+    /**
+     * Prepara la vista para acabarla en la GPU (los mismos argumentos que
+     * `render`). `live`: arrastrando; `warm`: adelantar un plano de los que
+     * aun no hacen falta. Devuelve los bits de lo que hay que recoger y subir
+     * (`gpu::IMG`...), o -1 si hay que revelar con `render`.
+     * @param {number} max_w
+     * @param {number} max_h
+     * @param {boolean} apply_crop
+     * @param {boolean} before
+     * @param {boolean} live
+     * @param {boolean} warm
+     * @returns {number}
+     */
+    gl_frame(max_w, max_h, apply_crop, before, live, warm) {
+        const ret = wasm.editor_gl_frame(this.__wbg_ptr, max_w, max_h, apply_crop, before, live, warm);
+        return ret;
+    }
+    /**
+     * @returns {Uint16Array}
+     */
+    gl_img() {
+        const ret = wasm.editor_gl_img(this.__wbg_ptr);
+        var v1 = getArrayU16FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        return v1;
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    gl_masks() {
+        const ret = wasm.editor_gl_masks(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * @returns {Uint32Array}
+     */
+    gl_params() {
+        const ret = wasm.editor_gl_params(this.__wbg_ptr);
+        var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * @returns {Uint16Array}
+     */
+    gl_planes() {
+        const ret = wasm.editor_gl_planes(this.__wbg_ptr);
+        var v1 = getArrayU16FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        return v1;
+    }
+    /**
+     * La GPU ha perdido las texturas: volver a mandarlo todo.
+     */
+    gl_resend() {
+        wasm.editor_gl_resend(this.__wbg_ptr);
+    }
+    /**
+     * @returns {number}
+     */
+    gl_slot() {
+        const ret = wasm.editor_gl_slot(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * @returns {number}
      */
     height() {
@@ -429,6 +513,24 @@ export function controls_json() {
 }
 
 /**
+ * Constantes del sombreador de `gl.js` (offsets de los parametros, tamanos
+ * de las tablas y matrices de color): salen del motor, no se copian a mano.
+ * @returns {string}
+ */
+export function gl_header() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.gl_header();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
  * Perfiles creativos disponibles (ademas de `lc.color`, el neutro).
  * @returns {string}
  */
@@ -475,9 +577,19 @@ const EditorFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_editor_free(ptr, 1));
 
+function getArrayF32FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getFloat32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
+}
+
 function getArrayF64FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getFloat64ArrayMemory0().subarray(ptr / 8, ptr / 8 + len);
+}
+
+function getArrayU16FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getUint16ArrayMemory0().subarray(ptr / 2, ptr / 2 + len);
 }
 
 function getArrayU32FromWasm0(ptr, len) {
@@ -490,6 +602,14 @@ function getArrayU8FromWasm0(ptr, len) {
     return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
 }
 
+let cachedFloat32ArrayMemory0 = null;
+function getFloat32ArrayMemory0() {
+    if (cachedFloat32ArrayMemory0 === null || cachedFloat32ArrayMemory0.byteLength === 0) {
+        cachedFloat32ArrayMemory0 = new Float32Array(wasm.memory.buffer);
+    }
+    return cachedFloat32ArrayMemory0;
+}
+
 let cachedFloat64ArrayMemory0 = null;
 function getFloat64ArrayMemory0() {
     if (cachedFloat64ArrayMemory0 === null || cachedFloat64ArrayMemory0.byteLength === 0) {
@@ -500,6 +620,14 @@ function getFloat64ArrayMemory0() {
 
 function getStringFromWasm0(ptr, len) {
     return decodeText(ptr >>> 0, len);
+}
+
+let cachedUint16ArrayMemory0 = null;
+function getUint16ArrayMemory0() {
+    if (cachedUint16ArrayMemory0 === null || cachedUint16ArrayMemory0.byteLength === 0) {
+        cachedUint16ArrayMemory0 = new Uint16Array(wasm.memory.buffer);
+    }
+    return cachedUint16ArrayMemory0;
 }
 
 let cachedUint32ArrayMemory0 = null;
@@ -609,7 +737,9 @@ function __wbg_finalize_init(instance, module) {
     wasmInstance = instance;
     wasm = instance.exports;
     wasmModule = module;
+    cachedFloat32ArrayMemory0 = null;
     cachedFloat64ArrayMemory0 = null;
+    cachedUint16ArrayMemory0 = null;
     cachedUint32ArrayMemory0 = null;
     cachedUint8ArrayMemory0 = null;
     wasm.__wbindgen_start();

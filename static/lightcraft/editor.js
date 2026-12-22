@@ -1,15 +1,18 @@
 // ── Editor LightCraft (aspecto Lightroom) ────────────────────────────────────
 // Sustituye al editor clasico de Geotagger. El revelado lo hace el motor de
 // LightCraft (https://github.com/storytold/lightcraft) compilado a
-// WebAssembly, en un Worker de ESTE navegador: el NAS solo entrega la foto y
-// recibe el JPEG terminado.
+// WebAssembly, en un Worker de ESTE navegador, y el acabado de cada fotograma
+// lo pone la GPU (gl.js). Nada bloquea la interfaz: se abre con la imagen que
+// el visor ya tenia, y al guardar el editor se cierra en el acto y la foto se
+// revela a resolucion completa de fondo.
 //
 // Los deslizadores salen de la tabla de controles del propio motor (ids,
 // rangos, valores por defecto, tipo de pista), asi que se comportan como en
 // LightCraft. Aqui solo se ponen las etiquetas en espanol y el orden de
 // Lightroom.
 //
-// Necesita del script principal: bust(), editedStamps y lcAfterSave().
+// Necesita del script principal: bust(), askConfirm(), toast(), lcAfterSave(),
+// lcLocalEdit(), lcSaveProgress() y lcFallback().
 (function () {
   "use strict";
 
@@ -139,6 +142,10 @@
     worker = new Worker(BASE + "worker.js", { type: "module" });
     worker.onmessage = (ev) => {
       const m = ev.data, p = pending[m.seq];
+      if (m.type === "better") {             // ha llegado la copia buena del NAS
+        if (file && opened) { W = m.w; H = m.h; requestRender(false); }
+        return;
+      }
       if (!p) return;
       delete pending[m.seq];
       if (m.type === "error") p.reject(new Error(m.msg)); else p.resolve(m);
@@ -151,33 +158,92 @@
     };
   }
 
+  // ── Arranque ───────────────────────────────────────────────────────────────
+  // El motor, el panel y el sombreador se preparan una vez, en cuanto se abre
+  // el visor (warm): al pulsar Editar ya no hay que esperarlos.
+  let G = null;                  // el acabado en la GPU (gl.js), si se puede
+  let booting = null;
+  function boot() {
+    if (!el) build();
+    startWorker();
+    if (!booting) {
+      booting = call({ type: "hello" }).then(async (r) => {
+        specs = {};
+        r.controls.forEach(sp => { specs[sp.id] = sp; });
+        specs["wb.tempRel"] = { id: "wb.tempRel", min: -100, max: 100, default: 0, step: 1, decimals: 0, track: { kind: "temp" } };
+        specs["wb.tintRel"] = { id: "wb.tintRel", min: -100, max: 100, default: 0, step: 1, decimals: 0, track: { kind: "tint" } };
+        registerMaskSpecs();
+        registerHealSpecs();
+        if (!st) st = freshState();
+        if (!panelBuilt) buildPanel();
+        startGpu(r.glsl);
+      });
+      booting.catch(() => { booting = null; });
+    }
+    return booting;
+  }
+  function startGpu(glsl) {
+    let g = null;
+    try {
+      g = window.LightCraftGL && window.LightCraftGL.create(el.querySelector(".lc-canvas"), glsl, () => {
+        // La GPU ha vuelto vacia (el movil la quito un rato): subirlo todo
+        if (file && worker) call({ type: "resend" }).then(() => requestRender(false), () => {});
+      });
+    } catch (e) { g = null; }
+    if (!g) return;
+    G = g;
+    g.ready.catch((e) => { console.warn("LightCraft sin GPU:", e.message); noGpu(); });
+  }
+  // Sin GPU: el motor revela entero, como siempre. Un lienzo que ya ha sido
+  // WebGL no admite otro uso, asi que se cambia por uno nuevo.
+  function noGpu() {
+    if (!G) return;
+    G = null;
+    const old = el.querySelector(".lc-canvas"), cv = old.cloneNode(false);
+    old.replaceWith(cv);
+    if (file) requestRender(false);
+  }
+
   // ── Revelado de la vista (el ultimo pedido gana) ───────────────────────────
-  let rendering = false, wanted = null;
-  // Lado del borrador mientras se arrastra: se ajusta solo para que cada
-  // fotograma tarde ~50 ms en ESTE dispositivo (un iPad grande a 2x pedia
-  // 1600 px = 250 ms por fotograma; a 720 px son ~55 ms). Al soltar se revela
-  // a calidad completa.
-  let draftSide = 760;
-  const DRAFT_MS = 50;
-  function requestRender(draft) {
-    wanted = { draft: !!draft };
+  // Arrastrando ("live") el motor solo recalcula parametros (~1 ms) y la GPU
+  // pinta la foto a resolucion completa. Al parar un momento se pide la vista
+  // exacta y se adelantan los planos que aun no hicieron falta (settle).
+  let rendering = false, wanted = null, opened = false, settleT = null;
+  // Lo que obliga a rehacer la imagen entera en cada paso (ruido, geometria,
+  // pinceladas) se revela a menor tamano mientras se arrastra: el lado se
+  // ajusta solo a ~55 ms por fotograma en ESTE dispositivo. El ruido no baja
+  // de 1000 px, que a menos no se ve.
+  const DRAFT_MS = 55;
+  const heavySide = { noise: 1400, geometry: 1000, mask: 1200, cpu: 760 };
+  const heavyMin = { noise: 1000, geometry: 480, mask: 640, cpu: 420 };
+  const heavyOf = (id) => /^detail\.nr/.test(id) ? "noise" : /^(optics|geometry)\./.test(id) || id === "crop.angle" ? "geometry" :
+    /^(cmp|brush)\.|^mask\.refine/.test(id) ? "mask" : null;
+  function requestRender(live, heavy) {
+    clearTimeout(settleT);
+    wanted = { live: !!live, heavy: live ? heavy || null : null };
     if (!rendering) pump();
   }
+  function settle(ms, warm) {
+    clearTimeout(settleT);
+    settleT = setTimeout(() => { if (!wanted && file) { wanted = { live: false, warm: !!warm }; if (!rendering) pump(); } }, ms);
+  }
+  // Tamano al que se ve la foto (con zoom, mas). La copia de trabajo llega a
+  // 2048 px; el motor no amplia por encima de eso.
+  function viewBox() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2), [aw, ah] = stageAvail();
+    const z = Math.max(1, view.s);
+    return [Math.min(4096, Math.round(aw * dpr * z)), Math.min(4096, Math.round(ah * dpr * z))];
+  }
   async function pump() {
-    if (!wanted || !file) return;
+    if (!wanted || !file || !opened) return;
     const o = wanted, f = file;
     wanted = null;
     rendering = true;
-    const stage = el.querySelector(".lc-stage");
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    // Con zoom se revela a la resolucion que se ve (la vista previa de
-    // trabajo llega a 2048 px; el motor no amplia por encima de eso)
-    const [aw, ah] = stageAvail();
-    let mw = Math.min(4096, Math.round(aw * dpr * view.s));
-    let mh = Math.min(4096, Math.round(ah * dpr * view.s));
-    if (o.draft) {
-      const k = Math.min(1, draftSide / Math.max(mw, mh));
-      mw = Math.round(mw * k); mh = Math.round(mh * k);
+    let [mw, mh] = viewBox(), reduced = false;
+    const cls = o.live ? (G ? o.heavy : o.heavy || "cpu") : null;
+    if (cls) {
+      const k = Math.min(1, heavySide[cls] / Math.max(mw, mh));
+      if (k < 0.85) { mw = Math.round(mw * k); mh = Math.round(mh * k); reduced = true; }
     }
     const t0 = performance.now();
     try {
@@ -185,17 +251,30 @@
       const m = curMask();
       // (las mascaras con IA calculan el sujeto o el cielo la primera vez: mas margen)
       const ia = (st.masks || []).length > 0;
-      const r = await callT({ type: "render", st: st, maxW: Math.max(64, mw), maxH: Math.max(64, mh),
-                              draft: o.draft, applyCrop: tool !== "crop", before: before,
-                              overlay: tool === "mask" && overlayOn && m && m.components.length ? m.id : -1 },
-                            ia ? 120000 : o.draft ? 4000 : 25000);
+      const ask = { type: G ? "frame" : "render", st: st, maxW: Math.max(64, mw), maxH: Math.max(64, mh),
+                    draft: o.live, live: o.live, warm: !!o.warm, applyCrop: tool !== "crop", before: before,
+                    overlay: tool === "mask" && overlayOn && m && m.components.length ? m.id : -1 };
+      const g = G;
+      if (g) await g.ready.catch(() => {});
+      const r = G || !g ? await callT(ask, ia ? 120000 : 25000) : null;
       if (file !== f) { rendering = false; if (wanted && file) pump(); return; }
-      draw(r);
-      fails = 0;
-      if (o.draft) {
-        const ms = performance.now() - t0;
-        draftSide = Math.round(Math.min(1400, Math.max(420, draftSide * Math.sqrt(DRAFT_MS / Math.max(5, ms)))));
+      if (!r) { if (!wanted) wanted = o; }                       // se quedo sin GPU: se repite
+      else if (r.type === "nogpu") { noGpu(); if (!wanted) wanted = o; }
+      else {
+        if (r.type === "frame") {
+          if (!G || !G.draw(r)) { if (G && G.isLost()) { rendering = false; return; } }
+          painted(r);
+          if (!wanted) {
+            if (r.approx || reduced || (o.live && r.more)) settle(o.live ? 220 : 0);
+            else if (r.more) settle(o.warm ? 30 : 160, true);
+          }
+        } else drawCpu(r);
+        if (cls) {
+          const ms = Math.max(4, r.ms || performance.now() - t0);
+          heavySide[cls] = Math.round(Math.min(2048, Math.max(heavyMin[cls], Math.min(heavySide[cls], Math.max(mw, mh)) * Math.sqrt(DRAFT_MS / ms))));
+        }
       }
+      fails = 0;
     } catch (e) {
       // El motor ha fallado o ha dejado de contestar (en un iPhone, por falta
       // de memoria, el sistema puede pararlo sin avisar). Antes el editor se
@@ -223,7 +302,7 @@
     if (!reviving) {
       const f = file;
       busy("Reiniciando el motor...");
-      reviving = restartWorker(f).finally(() => { reviving = null; if (!saving) busy(null); });
+      reviving = restartWorker(f).finally(() => { reviving = null; busy(null); });
     }
     return reviving;
   }
@@ -235,19 +314,39 @@
     });
   }
 
-  function draw(r) {
+  // Sin GPU: los pixeles vienen hechos del motor
+  function drawCpu(r) {
     const cv = el.querySelector(".lc-canvas");
     if (cv.width !== r.w || cv.height !== r.h) { cv.width = r.w; cv.height = r.h; }
     cv.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(r.px.buffer, r.px.byteOffset, r.px.byteLength), r.w, r.h), 0, 0);
+    showHist(r.hist);
+    painted(r);
+  }
+  // Ya hay fotograma nuevo en el lienzo: todo lo que va encima, a su sitio
+  function painted(r) {
+    hidePoster();
     fitCanvas();
-    lastHist = r.hist;
-    drawHistogram(r.hist);
-    drawCurve();
     applyTilt();
     el.querySelector(".lc-badge").classList.toggle("on", before);
     if (tool === "crop") layoutCrop();
     if (tool === "mask") layoutMaskLayer();
     if (tool === "heal") layoutHealLayer();
+    if (r.type === "frame") scheduleHist();
+  }
+  // El histograma sigue a la foto unas 12 veces por segundo
+  let histT = null, histAt = 0;
+  function scheduleHist() {
+    if (histT) return;
+    histT = setTimeout(() => {
+      histT = null; histAt = performance.now();
+      if (G && file && el.querySelector(".lc-hist canvas").clientWidth) G.histogram(showHist);
+    }, Math.max(0, 80 - (performance.now() - histAt)));
+  }
+  function showHist(h) {
+    if (!file) return;
+    lastHist = h;
+    drawHistogram(h);
+    drawCurve();
   }
 
   function drawHistogram(h) {
@@ -782,7 +881,6 @@
     else if (a === "maskeye") { const i = +target.closest("[data-mi]").dataset.mi; st.masks[i].visible = !st.masks[i].visible; commit(); requestRender(false); }
     else if (a === "maskdel") {
       const i = +target.closest("[data-mi]").dataset.mi;
-      if (!confirm("¿Borrar la máscara «" + st.masks[i].name + "»?")) return true;
       st.masks.splice(i, 1); selMask = Math.min(selMask, st.masks.length - 1); selComp = 0; commit(); requestRender(false);
     }
     else if (a === "compdel" && m && m.components.length > 1) { m.components.splice(selComp, 1); selComp = 0; commit(); requestRender(false); }
@@ -878,7 +976,7 @@
                          density: 100, erase: brush.erase, auto_mask: false };
         s.strokes.push(stroke);
         painting = stroke;
-        requestRender(true);
+        requestRender(true, "mask");
         return;
       }
       if (s.kind === "colorRange") {
@@ -902,7 +1000,7 @@
         if (cur) { cur.setAttribute("cx", x); cur.setAttribute("cy", y); cur.setAttribute("r", brush.size / 100 * 0.25 * v.L * v.scale); }
         if (painting) {
           const last = painting.points[painting.points.length - 1];
-          if (Math.hypot(p.x - last.x, p.y - last.y) > 0.004) { painting.points.push({ x: +p.x.toFixed(4), y: +p.y.toFixed(4) }); requestRender(true); }
+          if (Math.hypot(p.x - last.x, p.y - last.y) > 0.004) { painting.points.push({ x: +p.x.toFixed(4), y: +p.y.toFixed(4) }); requestRender(true, "mask"); }
         }
         return;
       }
@@ -921,7 +1019,7 @@
         else { s.rx = Math.max(0.01, d); s.ry = Math.max(0.01, d * 0.75); }
       }
       layoutMaskLayer();
-      requestRender(true);
+      requestRender(true, "mask");
     });
     const end = () => {
       if (painting) { painting = null; commit(); requestRender(false); }
@@ -973,7 +1071,7 @@
     if (a === "healmode") { heal.mode = target.dataset.mode; }
     else if (a === "healshow") { heal.show = target.checked; }
     else if (a === "healdel" && st.spots[selSpot]) { st.spots.splice(selSpot, 1); selSpot = -1; commit(); requestRender(false); }
-    else if (a === "healclear") { if (!confirm("¿Borrar todas las correcciones?")) return true; st.spots = []; selSpot = -1; commit(); requestRender(false); }
+    else if (a === "healclear") { st.spots = []; selSpot = -1; commit(); requestRender(false); }
     else if (a === "healsrc" && st.spots[selSpot]) { pickSource(st.spots[selSpot], true); return true; }
     else return false;
     renderHealPanel();
@@ -1106,7 +1204,7 @@
       '<div class="lc-body">' +
         '<div class="lc-stage">' +
           '<div class="lc-view">' +
-            '<canvas class="lc-canvas"></canvas>' +
+            '<canvas class="lc-canvas"></canvas><canvas class="lc-poster"></canvas>' +
             '<div class="lc-crop"><div class="lc-cbox">' +
               ["nw", "n", "ne", "e", "se", "s", "sw", "w"].map(h => '<div class="lc-ch" data-h="' + h + '"></div>').join("") +
             '</div></div>' +
@@ -1318,6 +1416,8 @@
     wireGestures();
   }
 
+  // Al soltar no se cambia de golpe a la vista exacta: se pide en cuanto hay
+  // un respiro (settle), por si el siguiente deslizador va detras
   function onValue(id, v, dragging) {
     if (isHealId(id)) { setVal(id, v); return; }
     if (id === "crop.angle") {
@@ -1327,11 +1427,11 @@
     } else {
       setVal(id, v);
     }
-    requestRender(dragging);
+    requestRender(dragging || !!G, dragging ? heavyOf(id) : null);
   }
 
   function keys(e) {
-    if (!el.classList.contains("on")) return;
+    if (!el.classList.contains("on") || document.querySelector(".modal-overlay.on")) return;
     const typing = e.target && (e.target.tagName === "INPUT" && e.target.type === "text" || e.target.tagName === "SELECT");
     const mod = e.ctrlKey || e.metaKey;
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (tool !== "edit") setTool("edit"); else close(false); }
@@ -1555,13 +1655,43 @@
     setTimeout(() => { el.querySelector(".lc-busy .lc-spin").style.display = ""; busy(null); }, 2600);
   }
 
-  async function open(f) {
-    if (!el) build();
-    startWorker();
-    file = f;
-    st = freshState();
-    undo = [snap()]; redo = [];
-    tool = "edit"; before = false; saving = false;
+  // Mientras el motor abre la foto se ve la que ya tenia el visor, en el mismo
+  // sitio y tamano: no hay pantalla de espera
+  function showPoster(img) {
+    const ps = el.querySelector(".lc-poster"), cv = el.querySelector(".lc-canvas");
+    const w = img && (img.naturalWidth || img.width), h = img && (img.naturalHeight || img.height);
+    if (!w || !h) { cv.width = cv.height = 1; ps.classList.remove("on"); return false; }
+    W = w; H = h;
+    cv.width = w; cv.height = h;          // da la proporcion; se ajusta al primer fotograma
+    fitCanvas();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    ps.width = Math.min(w, Math.round(parseFloat(cv.style.width) * dpr));
+    ps.height = Math.min(h, Math.round(parseFloat(cv.style.height) * dpr));
+    ps.style.width = cv.style.width; ps.style.height = cv.style.height;
+    try { ps.getContext("2d").drawImage(img, 0, 0, ps.width, ps.height); } catch (e) { return false; }
+    ps.classList.add("on");
+    return true;
+  }
+  function hidePoster() {
+    const ps = el.querySelector(".lc-poster");
+    if (!ps.classList.contains("on")) return;
+    ps.classList.remove("on");
+    ps.width = ps.height = 1;
+  }
+  const openMsg = (f) => ({ type: "open", url: bust("/api/preview?path=" + encodeURIComponent(f.path), f.path, f.mtime),
+                            source: srcUrl(f), proxy: proxyUrl(f) });
+
+  // shot: la imagen de la foto que ya esta en pantalla (la del visor)
+  async function open(f, shot) {
+    if (saves[f.path]) { say("err", "Esta foto aún se está guardando. Espera un momento."); return; }
+    boot().catch(() => {});
+    file = f; opened = false; wanted = null;
+    // Si el ultimo guardado fallo, los ajustes no se han perdido
+    st = failed[f.path] ? JSON.parse(failed[f.path]) : freshState();
+    delete failed[f.path];
+    undo = [JSON.stringify(freshState())]; redo = [];
+    if (hasChanges()) undo.push(snap());
+    tool = "edit"; before = false; saving = false; fails = 0;
     resetView(false);
     mixBand = 0; gradeZone = "shadows"; curveCh = "master"; lastHist = null;
     selMask = -1; selComp = 0; overlayOn = true; maskMenuFor = null; group = "light";
@@ -1575,119 +1705,204 @@
     el.querySelector(".lc-stage").classList.remove("crop", "masking");
     el.querySelectorAll(".lc-tools [data-tool]").forEach(b => b.classList.toggle("on", b.dataset.tool === "edit"));
     el.querySelector('[data-a="before"]').classList.remove("on");
-    const cv = el.querySelector(".lc-canvas");
-    cv.width = cv.height = 1;
+    el.querySelector(".lc-badge").classList.remove("on");
     el.classList.add("on");
     document.body.classList.add("lc-open");
     document.addEventListener("keydown", keys, true);
-    busy("Abriendo con LightCraft...");
+    busy(showPoster(shot) ? null : "Abriendo...");
+    const chrome = () => { syncControls(); rebindDynamic(); renderMaskPanel(); refreshChrome(); };
+    if (panelBuilt) chrome();
     try {
-      const r = await call({ type: "open", url: bust("/api/preview?path=" + encodeURIComponent(f.path), f.path, f.mtime),
-                             source: srcUrl(f), proxy: proxyUrl(f) });
+      const abierta = call(openMsg(f));
+      await boot();
+      if (file !== f) { abierta.catch(() => {}); return; }
+      chrome();
+      const r = await abierta;
       if (file !== f) return;
       W = r.w; H = r.h;
-      specs = {};
-      r.controls.forEach(sp => { specs[sp.id] = sp; });
-      specs["wb.tempRel"] = { id: "wb.tempRel", min: -100, max: 100, default: 0, step: 1, decimals: 0, track: { kind: "temp" } };
-      specs["wb.tintRel"] = { id: "wb.tintRel", min: -100, max: 100, default: 0, step: 1, decimals: 0, track: { kind: "tint" } };
-      registerMaskSpecs();
-      registerHealSpecs();
-      if (!panelBuilt) buildPanel();
+      opened = true;
       el.querySelector(".lc-dim").textContent = W + " × " + H + " (vista de trabajo)";
-      syncControls();
-      rebindDynamic();
-      renderMaskPanel();
-      refreshChrome();
       busy(null);
       requestRender(false);
     } catch (e) {
+      if (file !== f) return;
       busy(null);
       close(true);
       if (window.lcFallback) window.lcFallback(f, e);
     }
   }
 
-  function close(force) {
-    if (!el) return;
-    if (!force && file && hasChanges() && !confirm("¿Descartar los cambios sin guardar?")) return;
+  const say = (cls, text) => { if (window.toast) window.toast(cls, text); };
+
+  async function close(force) {
+    if (!el || !file) return;
+    if (!force && hasChanges()) {
+      const f = file;
+      if (!await window.askConfirm("¿Descartar los cambios?", "La foto se queda como estaba.", "Descartar", "Seguir editando") || file !== f) return;
+    }
     el.classList.remove("on");
     document.body.classList.remove("lc-open");
     document.removeEventListener("keydown", keys, true);
-    file = null;
+    file = null; wanted = null; opened = false;
+    clearTimeout(settleT);
+    hidePoster();
+    if (G) G.free();
+    if (worker) call({ type: "close" }).catch(() => {});
   }
+
+  // ── Guardar ────────────────────────────────────────────────────────────────
+  // El editor se cierra al momento y en el visor queda la edicion tal como se
+  // veia; la foto se revela a resolucion completa de fondo (en el NAS si puede,
+  // si no en otro Worker de este equipo) y al terminar se cambia por la buena.
+  const saves = {};              // ruta -> guardandose
+  const failed = {};             // ruta -> ajustes de un guardado que fallo
+  let localSaves = 0;            // revelandose en ESTE equipo: que no cierren la pagina
+  window.addEventListener("beforeunload", (e) => { if (localSaves) { e.preventDefault(); e.returnValue = ""; } });
 
   async function save() {
     if (!file || saving || !hasChanges()) return;
     saving = true;
     refreshChrome();
-    const f = file;
-    let data = {};
+    const f = file, state = snap(), pixels = hasPixelEdits();
+    let look = null, mattes = [];
     try {
-      if (!hasPixelEdits()) {
-        // Solo giro/volteo: via sin perdida (tag Orientation), como antes
-        busy("Guardando...");
-        const o = ORIENT_PARAMS[st.orient];
-        const res = await fetch("/api/edit", {
-          method: "POST", headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({ path: f.path, rotate: String(o.rotate), flip_h: o.flip_h, flip_v: o.flip_v })
-        });
-        data = await res.json();
-      } else if (await saveOnNas(f)) {
-        return;                       // sigue de fondo; el editor ya se cerro
-      } else {
-        const r = await exportPhoto(f);
-        if (!r) { busy(null); saving = false; refreshChrome(); return; }
-        busy("Guardando en el NAS...");
-        const isPng = r.bytes[0] === 0x89;
-        const fd = new FormData();
-        fd.append("path", f.path);
-        fd.append("params", snap());       // para el historial del original
-        fd.append("file", new Blob([r.bytes], { type: isPng ? "image/png" : "image/jpeg" }), isPng ? "edit.png" : "edit.jpg");
-        const res = await fetch("/api/edit_upload", { method: "POST", body: fd });
-        data = await res.json();
+      if (opened) {
+        look = await within(1500, finalLook());
+        // Las mascaras que calculo la IA van con la foto: que salgan iguales
+        if ((st.masks || []).length) mattes = (await callT({ type: "mattes", st }, 120000)).mattes || [];
       }
-    } catch (e) {
-      data = { error: e.message || "Error de conexión" };
-    }
-    busy(null);
+    } catch (e) { /* sin adelanto: se vera al terminar */ }
+    if (file !== f) return;
+    saves[f.path] = true;
+    try { if (look && window.lcLocalEdit) await window.lcLocalEdit(f.path, look); } catch (e) { /* idem */ }
     saving = false;
-    if (data.error) {
-      refreshChrome();
-      alert("No se pudo guardar: " + data.error);
+    close(true);
+    if (window.lcSaveProgress) window.lcSaveProgress("start", f);
+    let data;
+    try {
+      data = pixels ? await develop(f, state, mattes) : await rotateOnly(f, JSON.parse(state).orient);
+      if (data.error) throw new Error(data.error);
+    } catch (e) {
+      delete saves[f.path];
+      if (window.lcLocalEdit) window.lcLocalEdit(f.path, null);
+      if (e.cancelled) { if (window.lcSaveProgress) window.lcSaveProgress("cancel", f); return; }
+      failed[f.path] = state;
+      if (window.lcSaveProgress) window.lcSaveProgress("error", f, (e.message || "error de conexión") + ". Tus ajustes siguen ahí si vuelves a editarla");
       return;
     }
-    close(true);
+    delete saves[f.path];
+    if (window.lcSaveProgress) window.lcSaveProgress("done", f);
     if (window.lcAfterSave) window.lcAfterSave(f.path, data);
   }
+  const within = (ms, p) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error("tarda")), ms))]);
 
-  // Revelado a resolucion completa. Un iPhone puede no tener memoria para una
-  // foto grande (el motor trabaja en coma flotante: 24 Mpx son ~300 MB): si
-  // falla, se rearranca el motor y se ofrece guardar a menor tamano.
-  async function exportPhoto(f) {
+  // La edicion como se ve, con su recorte y sin adornos (mascara en rojo,
+  // "antes"): lo que ensena el visor mientras se guarda
+  async function finalLook() {
+    // El visor la ensena mas grande que el editor (sin GPU, lo que haya)
+    const dpr = G ? Math.min(window.devicePixelRatio || 1, 2) : 1, [vw, vh] = viewBox();
+    const mw = Math.max(vw, Math.round(innerWidth * dpr)), mh = Math.max(vh, Math.round(innerHeight * dpr));
+    const ask = { type: G ? "frame" : "render", st, maxW: mw, maxH: mh, applyCrop: true, before: false, overlay: -1, live: true };
+    const r = await call(ask);
+    if (r.type === "frame") { if (!G.draw(r)) return null; }
+    else if (r.type === "rendered") drawCpu(r);
+    else return null;
+    return new Promise((ok) => el.querySelector(".lc-canvas").toBlob(ok, "image/jpeg", 0.92));
+  }
+
+  // Solo giro/volteo: via sin perdida (tag Orientation)
+  async function rotateOnly(f, orient) {
+    const o = ORIENT_PARAMS[orient];
+    const res = await fetch("/api/edit", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: f.path, rotate: String(o.rotate), flip_h: o.flip_h, flip_v: o.flip_v })
+    });
+    return res.json();
+  }
+
+  async function develop(f, state, mattes) {
+    const nas = await developOnNas(f, state, mattes);
+    if (nas) return nas;
+    localSaves++;
+    try {
+      // De una en una: cada foto grande son cientos de MB
+      const mine = queue.then(() => exportPhoto(f, JSON.parse(state), mattes));
+      queue = mine.catch(() => {});
+      const r = await mine;
+      const isPng = r.bytes[0] === 0x89;
+      const fd = new FormData();
+      fd.append("path", f.path);
+      fd.append("params", state);        // para el historial del original
+      fd.append("file", new Blob([r.bytes], { type: isPng ? "image/png" : "image/jpeg" }), isPng ? "edit.png" : "edit.jpg");
+      return await (await fetch("/api/edit_upload", { method: "POST", body: fd })).json();
+    } finally { localSaves--; }
+  }
+  let queue = Promise.resolve();
+
+  // En el NAS (ver /api/edit_develop): solo se mandan los ajustes. null si el
+  // NAS no puede (sin el programa o sin memoria): entonces se revela aqui.
+  async function developOnNas(f, state, mattes) {
+    let job;
+    try {
+      const res = await fetch("/api/edit_develop", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: f.path, st: JSON.parse(state), params: state,
+                               mattes: mattes.map(m => ({ kind: m.kind, w: m.w, h: m.h, data: m.data })) })
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.status !== 202 || !d.job) {
+        if (d.fallback || res.status === 501 || res.status === 503) return null;
+        throw new Error(d.error || "HTTP " + res.status);
+      }
+      job = d.job;
+    } catch (e) {
+      if (/HTTP 4|no existe/.test(e.message)) throw e;
+      return null;
+    }
+    // Se pregunta cada poco; el revelado de una foto grande son segundos
+    for (let espera = 600; ; espera = Math.min(2000, espera * 1.4)) {
+      await new Promise(r => setTimeout(r, espera));
+      let d;
+      try { d = await (await fetch("/api/edit_develop/status?job=" + job)).json(); }
+      catch (e) { continue; }       // sin red un momento: se vuelve a preguntar
+      if (d.state === "running") continue;
+      if (d.state === "done") return d.result || {};
+      throw new Error(d.error || "error del NAS");
+    }
+  }
+
+  // Revelado a resolucion completa en un Worker propio (el del editor queda
+  // libre). Un iPhone puede no tener memoria para una foto grande (el motor
+  // trabaja en coma flotante: 24 Mpx son ~300 MB): si falla, se ofrece menos.
+  function exportOnce(msg) {
+    return new Promise((resolve, reject) => {
+      const w = new Worker(BASE + "worker.js", { type: "module" });
+      const end = (fn, v) => { w.terminate(); fn(v); };
+      w.onmessage = (ev) => ev.data.type === "error" ? end(reject, new Error(ev.data.msg)) : end(resolve, ev.data);
+      w.onerror = (e) => end(reject, new Error(e.message || "fallo del motor"));
+      w.postMessage(Object.assign({ type: "export", seq: 1 }, msg));
+    });
+  }
+  async function exportPhoto(f, state, mattes) {
     const url = srcUrl(f) || bust("/api/edit_source?path=" + encodeURIComponent(f.path), f.path);
     for (const side of [0, 4096, 2560]) {
-      busy(side ? "Revelando a " + side + " px..." : "Revelando a resolución completa con LightCraft...\nPuede tardar unos segundos.");
       try {
-        return await call({ type: "export", url, st, quality: 95, maxSide: side });
+        return await exportOnce({ url, st: state, quality: 95, maxSide: side, mattes });
       } catch (e) {
         if (/HTTP|existe|RAW/.test(e.message)) throw e;      // fallo del servidor, no de memoria
-        busy("Reiniciando el motor...");
-        await restartWorker(f);
         const next = side === 0 ? 4096 : side === 4096 ? 2560 : 0;
         if (!next) throw e;
-        busy(null);
-        if (!confirm("Este dispositivo no tiene memoria para revelar la foto a " +
-                     (side ? side + " px" : "resolución completa") + ".\n¿Guardarla a " + next + " px por el lado mayor?")) return null;
+        if (!await window.askConfirm("No hay memoria para la foto entera", "Este dispositivo no puede revelar " + f.name + " a " +
+                     (side ? side + " px" : "resolución completa") + ". ¿Guardarla a " + next + " px por el lado mayor?", "Guardar a " + next + " px", "No guardar"))
+          throw Object.assign(new Error("cancelado"), { cancelled: true });
       }
     }
-    return null;
   }
   async function restartWorker(f) {
     try { worker.terminate(); } catch (e) { /* ya estaba parado */ }
     worker = null;
     startWorker();
-    await call({ type: "open", url: bust("/api/preview?path=" + encodeURIComponent(f.path), f.path, f.mtime),
-                 source: srcUrl(f), proxy: proxyUrl(f) });
+    await call(openMsg(f));
   }
   // El original para editar: lo que el motor decodifica (JPEG, PNG, WebP, TIFF y
   // la vista previa de los RAW). HEIC no: va por la vista previa del servidor.
@@ -1702,50 +1917,6 @@
   function proxyUrl(f) {
     const ext = (f.ext || (f.name.match(/\.[^.]+$/) || [""])[0]).toLowerCase();
     return PROXY.includes(ext) ? bust("/api/edit_proxy?path=" + encodeURIComponent(f.path), f.path, f.mtime) : null;
-  }
-
-  // Guardar revelando en el NAS (ver /api/edit_develop): el movil solo manda
-  // los ajustes, el editor se cierra al momento y la galeria se actualiza al
-  // terminar. Devuelve false si el NAS no puede (sin el programa o sin
-  // memoria): entonces se revela aqui, como antes.
-  async function saveOnNas(f) {
-    busy("Guardando...");
-    let job;
-    try {
-      const mt = await call({ type: "mattes", st });
-      const res = await fetch("/api/edit_develop", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: f.path, st, params: snap(), mattes: mt.mattes || [] })
-      });
-      const d = await res.json().catch(() => ({}));
-      if (res.status !== 202 || !d.job) {
-        if (d.fallback || res.status === 501 || res.status === 503) return false;
-        throw new Error(d.error || "HTTP " + res.status);
-      }
-      job = d.job;
-    } catch (e) {
-      if (/HTTP 4|no existe/.test(e.message)) throw e;
-      return false;                 // sin NAS por lo que sea: se revela aqui
-    }
-    busy(null);
-    saving = false;
-    close(true);
-    if (window.lcSaveProgress) window.lcSaveProgress("start", f);
-    // Se pregunta cada poco; el revelado de una foto grande son segundos
-    for (let espera = 600; ; espera = Math.min(2000, espera * 1.4)) {
-      await new Promise(r => setTimeout(r, espera));
-      let d;
-      try { d = await (await fetch("/api/edit_develop/status?job=" + job)).json(); }
-      catch (e) { continue; }       // sin red un momento: se vuelve a preguntar
-      if (d.state === "running") continue;
-      if (d.state === "done") {
-        if (window.lcSaveProgress) window.lcSaveProgress("done", f);
-        if (window.lcAfterSave) window.lcAfterSave(f.path, d.result || {});
-      } else {
-        if (window.lcSaveProgress) window.lcSaveProgress("error", f, d.error);
-      }
-      return true;
-    }
   }
 
   // ── Tactil: iPhone / iPad ─────────────────────────────────────────────────
@@ -2039,7 +2210,10 @@
     return typeof WebAssembly === "object" && typeof Worker === "function";
   }
 
+  // warm: preparar motor, panel y GPU con calma, antes de que haga falta
   window.LightCraftEditor = { open: open, close: close, supported: supported,
+                              warm: () => { boot().catch(() => {}); },
+                              gpu: () => !!G,
                               isOpen: () => !!(el && el.classList.contains("on")),
                               state: () => JSON.parse(JSON.stringify(st)) };
 })();

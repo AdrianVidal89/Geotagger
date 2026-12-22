@@ -40,6 +40,8 @@ body.lc-open{overflow:hidden}
 .lc-stage.zoomed .lc-canvas{cursor:grab;box-shadow:none}
 .lc-stage.zoomed .lc-canvas:active{cursor:grabbing}
 .lc-canvas{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;display:block;box-shadow:0 2px 18px rgba(0,0,0,.6);cursor:zoom-in;flex-shrink:0}
+.lc-poster{position:absolute;inset:0;margin:auto;display:none;pointer-events:none}
+.lc-poster.on{display:block}
 .lc-stage.crop .lc-canvas{cursor:default}
 .lc-badge{position:absolute;left:12px;top:12px;padding:3px 8px;border-radius:4px;background:rgba(0,0,0,.65);
   color:#fff;font-size:11px;letter-spacing:.04em;text-transform:uppercase;display:none;pointer-events:none}

@@ -4287,7 +4287,7 @@ let vwAnim = null, vwClosing = [], vwCloseT = 0, vwSpinT = 0, vwTrackX = 0;
 const vwSeen = new Set();
 const vwReduced = window.matchMedia ? matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
 
-function previewUrl(f) { return bust("/api/preview?path=" + encodeURIComponent(f.path), f.path, f.mtime); }
+function previewUrl(f) { return localEdits[f.path] || bust("/api/preview?path=" + encodeURIComponent(f.path), f.path, f.mtime); }
 // t=: version del formato de miniatura. Sube cuando cambia COMO se hacen, para
 // que el navegador no siga ensenando las viejas (las guarda 30 dias). t=2: las
 // que salieron grises por usar el "gain map" HDR de los moviles.
@@ -4326,11 +4326,16 @@ function vwLoad(sl, f) {
   const pv = previewUrl(f);
   if (sl.file === f && sl.url === pv) return;        // ya la tiene, o esta en ello
   const tk = ++sl.token;
+  // La misma foto con otra version (recien editada): se queda la que hay hasta
+  // tener la nueva, sin pasar por la miniatura
+  const same = sl.file === f && img.classList.contains("ready");
   sl.file = f; sl.url = pv;
-  img.classList.remove("ready");
-  img.removeAttribute("src");
+  if (!same) {
+    img.classList.remove("ready");
+    img.removeAttribute("src");
+  }
   const th = thumbUrl(f);
-  const first = vwSeen.has(pv) ? pv : (thumbMem.get(th) || th);
+  const first = same ? null : vwSeen.has(pv) || localEdits[f.path] ? pv : (thumbMem.get(th) || th);
   let firstFailed = false;
   img.onload = () => {
     if (sl.token !== tk) return;
@@ -4342,7 +4347,7 @@ function vwLoad(sl, f) {
     if (first === pv) { vwSeen.delete(pv); sl.url = ""; vwLoad(sl, f); return; }
     firstFailed = true;
   };
-  img.src = first;
+  if (first) img.src = first;
   if (first === pv) return;
   const probe = new Image();
   probe.decoding = "async";
@@ -4587,6 +4592,7 @@ function vwSync() {
   vwLoad(vwCur, f);
   for (const sl of vwSlides) if (sl !== vwCur) vwLoad(sl, currentFiles[viewerIndex + sl.slot] || null);
   vwSpin(!vwImg.classList.contains("ready"));
+  lcWarm();
 
   document.getElementById("vw-name").textContent = f.name;
   document.getElementById("vw-count").textContent = (viewerIndex + 1) + " / " + currentFiles.length;
@@ -6729,6 +6735,7 @@ async function edSave() {
 // Guardado de fondo en el NAS (editor LightCraft): el editor ya se cerro y la
 // edicion se revela alli; aqui solo se avisa de como va
 let lcSaving = 0;
+// state: start, done, error o cancel
 window.lcSaveProgress = function (state, f, err) {
   if (state === "start") {
     lcSaving++;
@@ -6736,8 +6743,37 @@ window.lcSaveProgress = function (state, f, err) {
     return;
   }
   lcSaving = Math.max(0, lcSaving - 1);
-  if (state === "done") toast("ok", "Edición guardada");
+  if (state === "cancel") $("toast").classList.remove("up");
+  else if (state === "done" && lcSaving) toastBusy(lcSaving > 1 ? "Guardando " + lcSaving + " ediciones..." : "Guardando la edición...");
+  else if (state === "done") toast("ok", "Edición guardada");
   else toast("err", "No se pudo guardar " + (f ? f.name : "la edición") + ": " + (err || "error"));
+};
+
+// La edicion como se veia en el editor (JPEG), mientras la foto de verdad se
+// revela de fondo: el visor y la galeria la ensenan ya. Con null se retira.
+const localEdits = {};
+window.lcLocalEdit = async function (path, blob) {
+  const old = localEdits[path];
+  delete localEdits[path];
+  if (old) setTimeout(() => URL.revokeObjectURL(old), 30000);
+  if (blob) {
+    const url = localEdits[path] = URL.createObjectURL(blob);
+    const img = new Image();
+    img.src = url;
+    try { await img.decode(); } catch (e) { /* se vera al cargar */ }
+    const idx = currentFiles.findIndex(f => f.path === path), card = vg.cards.get(idx);
+    if (card && card.dataset.src === thumbUrl(currentFiles[idx])) card.firstElementChild.src = url;
+  }
+  const cur = currentFiles[viewerIndex];
+  if (cur && cur.path === path && viewerEl.classList.contains("on")) {
+    if (blob && vwCur.file === cur && vwImg.classList.contains("ready")) {
+      // Ya decodificada: se cambia antes de que se cierre el editor
+      vwCur.token++;
+      vwCur.url = localEdits[path];
+      vwImg.src = localEdits[path];
+      try { await vwImg.decode(); } catch (e) { /* idem */ }
+    } else if (!vwLean) vwSync();
+  }
 };
 
 // Despues de guardar una edicion (editor clasico o LightCraft)
@@ -6756,6 +6792,7 @@ function lcAfterSave(editedPath, data) {
 // Recarga miniatura y vista previa de una foto reescrita en su sitio.
 // hasOrig: si ahora tiene original guardado (tras editar) o no (tras restaurar)
 function refreshEditedPhoto(editedPath, hasOrig) {
+  window.lcLocalEdit(editedPath, null);
   editedStamps[editedPath] = Date.now();
   for (const list of [currentFiles, allFiles]) {
     const it = list.find(f => f.path === editedPath);
@@ -6778,9 +6815,23 @@ function lcFallback(f, err) {
 document.getElementById("vw-edit-btn").addEventListener("click", () => {
   const f = currentFiles[viewerIndex];
   if (!f) return;
-  if (window.LightCraftEditor && LightCraftEditor.supported()) { vwSlim(); LightCraftEditor.open(f); }
+  if (window.LightCraftEditor && LightCraftEditor.supported()) {
+    LightCraftEditor.open(f, vwImg.classList.contains("ready") ? vwImg : null);
+    // En un equipo de mesa el visor se queda montado debajo: volver es inmediato
+    if (LightCraftEditor.isOpen() && matchMedia("(pointer: coarse)").matches) vwSlim();
+  }
   else openEditor(f);
 });
+// El motor del editor se prepara con el visor ya quieto: al pulsar Editar no se espera
+function lcWarm() {
+  clearTimeout(lcWarm.t);
+  if (!window.LightCraftEditor || !LightCraftEditor.supported()) return;
+  lcWarm.t = setTimeout(() => {
+    if (viewerIndex < 0) return;
+    lcWarm = () => {};
+    (window.requestIdleCallback || setTimeout)(() => LightCraftEditor.warm(), { timeout: 1500 });
+  }, 700);
+}
 
 // Deshacer ediciones: el servidor guardo el original antes de la primera
 // edicion (ver ORIGINALES en app.py)
@@ -6988,6 +7039,7 @@ loadFavorites();
 navigate(pathFromHash(), { replace: true, sub: subFromHash() });
 </script>
 <!-- Editor LightCraft (motor en WebAssembly, ver lightcraft-bridge/) -->
+<script src="/static/lightcraft/gl.js"></script>
 <script src="/static/lightcraft/editor.js"></script>
 </body>
 </html>
