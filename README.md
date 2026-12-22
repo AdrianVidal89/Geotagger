@@ -927,6 +927,24 @@ el navegador**, en un Worker:
   y queda en cache). Antes el movil bajaba el original entero (20-40 MB) y lo
   descomprimia solo para trabajar a 2048 px. Medido con 24 Mpx: 2,7 MB en vez
   de 18 MB, y el motor la abre en 0,16 s en vez de 0,77 s.
+- **El acabado de cada fotograma lo pone la GPU** (WebGL2, `gl.js`). El motor
+  prepara una vez lo que depende de los pixeles vecinos (imagen con el balance
+  de blancos, base, claridad, textura, neblina, mascaras) y lo sube como
+  texturas; al mover un control solo recalcula unos parametros (1-3 ms) y el
+  sombreador hace el resto a la resolucion completa de la pantalla. Antes lo
+  hacia la CPU entero en cada paso (80-130 ms) y por eso habia que arrastrar a
+  media resolucion. El sombreador es la traduccion del de LightCraft
+  (`finish.wgsl`) y usa sus mismos parametros: comparado con el motor en una
+  treintena de casos, la diferencia maxima es de 1 nivel sobre 255. Ruido,
+  optica, geometria y pinceladas rehacen la imagen, asi que arrastrando se ven
+  a menor tamano y nitidos al soltar. Sin WebGL2, revela la CPU como antes.
+- **Abrir es inmediato**: se enseña la foto que el visor ya tenia y el motor
+  (precargado con el visor) empieza con esa misma vista previa; cuando llega la
+  copia de trabajo del NAS, la sustituye sola.
+- **Guardar tambien**: el editor se cierra en el acto y el visor y la galeria
+  enseñan la edicion como se veia mientras se revela de verdad. Si el guardado
+  falla se avisa, y al volver a editar esa foto los ajustes siguen ahi (hasta
+  recargar la pagina).
 - **Al guardar, revela el NAS** (`/api/edit_develop`), con el mismo motor
   compilado para su procesador (`lc-export`, ver
   `lightcraft-bridge/src/bin/lc_export.rs`; misma salida que el navegador:
@@ -945,6 +963,13 @@ el navegador**, en un Worker:
 - Girar o voltear sin tocar nada mas sigue siendo la via **sin perdida**
   (solo cambia la etiqueta Orientation).
 - Si el navegador no puede con WebAssembly, se abre el editor clasico.
+
+**Por que no una version mas nueva de LightCraft**: se probo la 0.23.0
+(diciembre de 2026). Compila y pasa las pruebas, pero en el navegador es mas
+lenta (Sombras pasa de ~115 a ~780 ms por fotograma en CPU; el resto, un
+20-60 % mas), y su version web tampoco usa la GPU. Si se actualiza, hay que
+revisar `lightcraft-bridge/src/gpu.rs` y el sombreador de `gl.js`, que siguen
+los parametros internos de esta revision.
 
 Para actualizar el motor: cambiar `rev` en `lightcraft-bridge/Cargo.toml` y
 ejecutar `lightcraft-bridge/build.sh` (necesita Rust con el target

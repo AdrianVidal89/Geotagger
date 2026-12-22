@@ -12,6 +12,8 @@
 //! y al servidor solo le llega el JPEG terminado.
 #![forbid(unsafe_code)]
 
+mod gpu;
+
 use std::sync::Arc;
 
 use lightcraft_codecs::{ChromaSubsampling, DecodeOptions, EncodeImage, EncodeMeta};
@@ -207,6 +209,73 @@ pub struct Editor {
     overlay: i32,
     /// Tono medio y blanco real de la foto (pivote del Contraste, Blancos)
     tones: (f64, f64),
+    /// Vista previa con el acabado en la GPU (ver `gpu`)
+    gpu: gpu::Gpu,
+}
+
+/// Constantes del sombreador de `gl.js` (offsets de los parametros, tamanos
+/// de las tablas y matrices de color): salen del motor, no se copian a mano.
+#[wasm_bindgen]
+pub fn gl_header() -> String {
+    gpu::glsl_header()
+}
+
+#[wasm_bindgen]
+impl Editor {
+    /// Prepara la vista para acabarla en la GPU (los mismos argumentos que
+    /// `render`). `live`: arrastrando; `warm`: adelantar un plano de los que
+    /// aun no hacen falta. Devuelve los bits de lo que hay que recoger y subir
+    /// (`gpu::IMG`...), o -1 si hay que revelar con `render`.
+    pub fn gl_frame(&mut self, max_w: usize, max_h: usize, apply_crop: bool, before: bool, live: bool, warm: bool) -> i32 {
+        let (max_w, max_h) = self.fit(max_w, max_h, apply_crop);
+        let ask = gpu::Ask { max_w, max_h, apply_crop, live, warm, before, overlay: self.overlay };
+        let s = if before { lightcraft_pipeline::before_settings(&self.settings) } else { effective(&self.settings, self.tones) };
+        let r = self.gpu.frame(&self.src, &self.info, &s, &ask);
+        (self.out_w, self.out_h) = (self.gpu.w, self.gpu.h);
+        r.map_or(-1, |v| v as i32)
+    }
+    pub fn gl_slot(&self) -> usize {
+        self.gpu.slot
+    }
+    pub fn gl_params(&self) -> Vec<u32> {
+        self.gpu.params.clone()
+    }
+    pub fn gl_aux(&self) -> Vec<f32> {
+        self.gpu.aux.clone()
+    }
+    pub fn gl_img(&self) -> Vec<u16> {
+        self.gpu.img()
+    }
+    pub fn gl_planes(&self) -> Vec<u16> {
+        self.gpu.planes()
+    }
+    pub fn gl_chroma(&self) -> Vec<u16> {
+        self.gpu.chroma()
+    }
+    pub fn gl_masks(&self) -> Vec<u8> {
+        self.gpu.masks()
+    }
+    /// La GPU ha perdido las texturas: volver a mandarlo todo.
+    pub fn gl_resend(&mut self) {
+        self.gpu.resend();
+    }
+}
+
+impl Editor {
+    /// Tamano de la vista dentro de `max_w × max_h`. El pipeline amplia si se
+    /// le pide mas que la foto: nunca por encima de su tamano real (tras
+    /// recorte y giro).
+    fn fit(&self, max_w: usize, max_h: usize, apply_crop: bool) -> (usize, usize) {
+        let (nw, nh) = if apply_crop {
+            lightcraft_pipeline::native_output_size(self.src.width, self.src.height, &self.settings)
+        } else {
+            let mut whole = self.settings.clone();
+            whole.crop.geometry = lightcraft_geom::CropGeometry::default();
+            lightcraft_pipeline::native_output_size(self.src.width, self.src.height, &whole)
+        };
+        let scale = (nw / max_w.max(1) as f64).max(nh / max_h.max(1) as f64).max(1.0);
+        (((nw / scale).round() as usize).clamp(1, max_w.max(1)), ((nh / scale).round() as usize).clamp(1, max_h.max(1)))
+    }
 }
 
 #[wasm_bindgen]
@@ -232,6 +301,7 @@ impl Editor {
             histogram: Vec::new(),
             overlay: -1,
             tones,
+            gpu: gpu::Gpu::default(),
         })
     }
 
@@ -467,18 +537,7 @@ impl Editor {
     /// entera (herramienta de recorte). `before`: el "antes" (sin ajustes,
     /// con el mismo encuadre).
     pub fn render(&mut self, max_w: usize, max_h: usize, draft: bool, apply_crop: bool, before: bool) -> Vec<u8> {
-        // El pipeline amplia si se le pide mas que la foto: nunca por encima
-        // de su tamano real (tras recorte y giro)
-        let (nw, nh) = if apply_crop {
-            lightcraft_pipeline::native_output_size(self.src.width, self.src.height, &self.settings)
-        } else {
-            let mut whole = self.settings.clone();
-            whole.crop.geometry = lightcraft_geom::CropGeometry::default();
-            lightcraft_pipeline::native_output_size(self.src.width, self.src.height, &whole)
-        };
-        let scale = (nw / max_w.max(1) as f64).max(nh / max_h.max(1) as f64).max(1.0);
-        let fw = ((nw / scale).round() as usize).clamp(1, max_w.max(1));
-        let fh = ((nh / scale).round() as usize).clamp(1, max_h.max(1));
+        let (fw, fh) = self.fit(max_w, max_h, apply_crop);
         let mut req = RenderRequest::fit(fw, fh);
         req.quality = if draft { Quality::Draft } else { Quality::Full };
         req.apply_crop = apply_crop;
@@ -523,11 +582,13 @@ impl Editor {
         m.push(k, lightcraft_raster::Image { width: w, height: h, data: data.to_vec() });
         self.info.mattes = Some(Arc::new(m));
         self.cache.clear();
+        self.gpu.clear();
         true
     }
     pub fn clear_mattes(&mut self) {
         self.info.mattes = None;
         self.cache.clear();
+        self.gpu.clear();
     }
     /// La foto tal cual (sin ajustes, giro ni recorte) dentro de `max_w × max_h`:
     /// la entrada de los modelos de segmentacion.

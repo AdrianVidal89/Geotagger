@@ -2,17 +2,26 @@
 // Corre aparte para que mover un deslizador nunca congele la interfaz.
 //
 // Mensajes (todos llevan `seq`, que vuelve en la respuesta):
-//   open    {url}                         -> opened {w, h, controls, profiles}
+//   hello   {}                            -> hello {controls, profiles, glsl}
+//   open    {url, proxy, source}          -> opened {w, h}; si se abrio con la
+//           vista previa del visor, al llegar la copia buena avisa: better {w, h}
+//   frame   {st, maxW, maxH, applyCrop, before, overlay, live, warm}
+//                                         -> frame {w, h, params, aux, ...}: lo que
+//           la GPU necesita para acabar la vista (gl.js); solo lleva lo que cambia
 //   render  {st, maxW, maxH, draft, applyCrop, before}
-//                                         -> rendered {w, h, px, hist}
+//                                         -> rendered {w, h, px, hist}: sin GPU
+//   resend  {}   la GPU perdio las texturas: el proximo frame lleva todo
+//   close   {}   soltar la foto
 //   auto    {st}                          -> auto {values}
 //   autoWb  {st}                          -> autoWb {temp, tint}
 //   export  {url, st, png, quality}       -> exported {bytes}
 //   cualquier fallo                       -> error {msg}
-import init, { Editor, controls_json, profiles_json } from "./geotagger_lightcraft.js";
+import init, { Editor, controls_json, profiles_json, gl_header } from "./geotagger_lightcraft.js";
 
 const ready = init();
 let ed = null;           // la foto de trabajo (~2048 px)
+let gen = 0;             // cambia con cada foto abierta
+let lastWork = 0;        // ultimo revelado (para cambiar la copia sin molestar)
 let srcBytes = null, srcOrient = 1, srcUrl = null;   // el original, para guardar sin volver a bajarlo
 
 // ── IA: sujeto y cielo ───────────────────────────────────────────────────────
@@ -86,9 +95,9 @@ async function ensureMattes(kinds) {
   for (const k of kinds) {
     if (mattes[k]) continue;
     if (!jobs[k]) {
-      const target = ed;
+      const g = gen;
       jobs[k] = computeMatte(k).then((mt) => {
-        if (ed === target) { mattes[k] = mt; ed.set_matte(k, mt.w, mt.h, mt.data); }
+        if (gen === g && ed) { mattes[k] = mt; ed.set_matte(k, mt.w, mt.h, mt.data); }
       }).finally(() => { delete jobs[k]; });
     }
     await jobs[k];
@@ -125,44 +134,76 @@ async function fetchBytes(url, accept) {
   return { bytes: new Uint8Array(await res.arrayBuffer()), headers: res.headers };
 }
 
+// Abre la foto. Lo primero que llegue de estas dos:
+//  - la vista previa que el visor ya tenia (2048 px, sale de la cache del
+//    navegador): se puede empezar a editar sin esperar al NAS;
+//  - la copia de trabajo del NAS (2048 px, JPEG 95 4:4:4), la buena. Si llega
+//    despues, sustituye a la otra en un momento de calma y se avisa.
+// Sin copia de trabajo (PNG, TIFF, HEIC): el original, o la vista previa.
+async function openPhoto(m) {
+  const g = ++gen;
+  if (ed) { ed.free(); ed = null; }
+  mattes = {}; srcBytes = null; srcUrl = null;
+  const put = (e) => {
+    if (g !== gen) { e.free(); return false; }
+    if (ed) ed.free();
+    ed = e;
+    for (const [k, mt] of Object.entries(mattes)) ed.set_matte(k, mt.w, mt.h, mt.data);
+    return true;
+  };
+  const best = async () => {
+    if (m.proxy) {
+      try {
+        const { bytes, headers } = await fetchBytes(m.proxy);
+        return { bytes, orient: parseInt(headers.get("X-Orientation") || "1", 10) || 1 };
+      } catch (e) { /* sin copia de trabajo: el original */ }
+    }
+    if (!m.source) return null;
+    const { bytes, headers } = await fetchBytes(m.source);
+    return { bytes, orient: parseInt(headers.get("X-Orientation") || "1", 10) || 1, keep: true };
+  };
+  const good = best();
+  let done = false;
+  const quick = m.url ? fetchBytes(m.url, "image/webp,image/*").then((r) => {
+    if (!done && g === gen) put(new Editor(r.bytes, 1, 2048));
+  }) : Promise.reject(new Error("sin vista previa"));
+  const goodPut = good.then(async (r) => {
+    if (!r || g !== gen) return;
+    const late = !!ed;
+    // Cambiarla cuesta ~0,1 s: que no caiga en medio de un arrastre
+    while (late && performance.now() - lastWork < 500 && g === gen) await new Promise((ok) => setTimeout(ok, 120));
+    if (g !== gen) return;
+    if (!late) done = true;
+    if (!put(new Editor(r.bytes, r.orient, 2048))) return;
+    srcOrient = r.orient;
+    if (r.keep) { srcBytes = r.bytes; srcUrl = m.source; }
+    if (late) self.postMessage({ type: "better", w: ed.width(), h: ed.height() });
+  });
+  goodPut.catch(() => {});
+  quick.catch(() => {});
+  // Basta con una; si fallan las dos, el error del original
+  await Promise.any([quick, goodPut.then(() => { if (!ed && g === gen) throw new Error("sin imagen"); })])
+    .catch(() => goodPut.then(() => { throw new Error("no se pudo leer la foto"); }));
+}
+
 self.onmessage = async (ev) => {
   const m = ev.data;
   try {
     await ready;
-    if (m.type === "open") {
+    if (m.type === "hello") {
+      self.postMessage({ type: "hello", seq: m.seq, controls: JSON.parse(controls_json()), profiles: JSON.parse(profiles_json()), glsl: gl_header() });
+    } else if (m.type === "close") {
+      gen++;
       if (ed) { ed.free(); ed = null; }
-      mattes = {};
-      srcBytes = null; srcUrl = null;
-      let abierta = false;
-      if (m.proxy) {
-        // La copia de trabajo del NAS (2048 px, JPEG 95 4:4:4): la misma foto
-        // que daria decodificar el original aqui, sin bajar 20-40 MB ni
-        // descomprimirlos en el movil. El original solo se pide al guardar.
-        try {
-          const { bytes, headers } = await fetchBytes(m.proxy);
-          srcOrient = parseInt(headers.get("X-Orientation") || "1", 10) || 1;
-          ed = new Editor(bytes, srcOrient, 2048);
-          srcUrl = m.proxy;
-          abierta = true;
-        } catch (e) { /* sin copia de trabajo: el original, como antes */ }
-      }
-      if (abierta) {
-        // ya esta
-      } else if (m.source) {
-        // El ORIGINAL (o la vista previa grande de un RAW), decodificado aqui con
-        // los codecs de LightCraft a 2048 px: sin pasar por el WebP comprimido
-        // del visor, que con sombras o curvas fuertes dejaba bandas y halos
-        const { bytes, headers } = await fetchBytes(m.source);
-        srcOrient = parseInt(headers.get("X-Orientation") || "1", 10) || 1;
-        ed = new Editor(bytes, srcOrient, 2048);
-        srcBytes = bytes; srcUrl = m.source;
-      } else {
-        // Formatos que el motor no abre (HEIC): la vista previa del servidor
-        const { bytes } = await fetchBytes(m.url, "image/webp,image/*");
-        ed = new Editor(bytes, 1, 2048);
-      }
-      self.postMessage({ type: "opened", seq: m.seq, w: ed.width(), h: ed.height(),
-                         controls: JSON.parse(controls_json()), profiles: JSON.parse(profiles_json()) });
+      mattes = {}; srcBytes = null; srcUrl = null;
+      self.postMessage({ type: "closed", seq: m.seq });
+    } else if (m.type === "resend") {
+      if (ed) ed.gl_resend();
+      self.postMessage({ type: "resend", seq: m.seq });
+    } else if (m.type === "open") {
+      await openPhoto(m);
+      if (ed) self.postMessage({ type: "opened", seq: m.seq, w: ed.width(), h: ed.height() });
+      else throw new Error("la foto se ha cerrado");
     } else if (m.type === "mattes") {
       // Las mascaras de la IA que pide el estado, para revelar en el NAS
       await ensureMattes(neededMattes(m.st));
@@ -170,7 +211,7 @@ self.onmessage = async (ev) => {
       for (const [kind, mt] of Object.entries(mattes)) {
         let bin = "";
         for (let i = 0; i < mt.data.length; i += 0x8000) bin += String.fromCharCode.apply(null, mt.data.subarray(i, i + 0x8000));
-        out.push({ kind, w: mt.w, h: mt.h, data: btoa(bin) });
+        out.push({ kind, w: mt.w, h: mt.h, data: btoa(bin), raw: mt.data });
       }
       self.postMessage({ type: "mattes", seq: m.seq, mattes: out });
     } else if (m.type === "ai") {
@@ -182,6 +223,23 @@ self.onmessage = async (ev) => {
       const a = m.avoid;
       self.postMessage({ type: "spotSource", seq: m.seq,
                          offset: Array.from(ed.pick_spot_source(JSON.stringify(m.spot), a ? a[0] : 0, a ? a[1] : 0, !!a)) });
+    } else if (m.type === "frame") {
+      if (!ed) throw new Error("no hay foto abierta");
+      await ensureMattes(neededMattes(m.st));
+      const t0 = performance.now();
+      apply(ed, m.st);
+      ed.set_overlay(m.overlay == null ? -1 : m.overlay);
+      const bits = ed.gl_frame(m.maxW, m.maxH, m.applyCrop !== false, !!m.before, !!m.live, !!m.warm);
+      if (bits < 0) { self.postMessage({ type: "nogpu", seq: m.seq }); return; }
+      const r = { type: "frame", seq: m.seq, w: ed.out_width(), h: ed.out_height(), slot: ed.gl_slot(),
+                  params: ed.gl_params(), aux: ed.gl_aux(), approx: !!(bits & 16), more: !!(bits & 32) };
+      if (bits & 1) r.img = ed.gl_img();
+      if (bits & 2) r.planes = ed.gl_planes();
+      if (bits & 4) r.masks = ed.gl_masks();
+      if (bits & 8) r.chroma = ed.gl_chroma();
+      lastWork = performance.now();
+      r.ms = lastWork - t0;
+      self.postMessage(r, [r.params, r.aux, r.img, r.planes, r.masks, r.chroma].filter(Boolean).map(x => x.buffer));
     } else if (m.type === "render") {
       await ensureMattes(neededMattes(m.st));
       apply(ed, m.st);
@@ -210,7 +268,8 @@ self.onmessage = async (ev) => {
         orient = parseInt(r.headers.get("X-Orientation") || "1", 10) || 1;
       }
       // maxSide: en un movil sin memoria para la foto entera, revelarla mas pequena
-      await ensureMattes(neededMattes(m.st));
+      if (m.mattes) { mattes = {}; for (const mt of m.mattes) mattes[mt.kind] = { w: mt.w, h: mt.h, data: mt.raw }; }
+      else await ensureMattes(neededMattes(m.st));
       const full = new Editor(bytes, orient, m.maxSide || 0);
       // Ya decodificada: los bytes del original sobran (menos memoria en el pico)
       bytes = null; srcBytes = null; srcUrl = null;
